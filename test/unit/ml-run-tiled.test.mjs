@@ -134,3 +134,65 @@ test('parameter validation', async () => {
   await assert.rejects(runTiled(boxBlurTileFn, img, 10, 10, { tileSize: 32, overlap: 16 }), /overlap/);
   await assert.rejects(runTiled(boxBlurTileFn, img, 11, 10), /data length/);
 });
+
+// ── scale > 1 (super-resolution) ─────────────────────────────────────
+
+/** Nearest ×s upsample of a 3×3 box blur — shift-invariant, so the tiled
+ *  and whole-image results must agree across every seam. */
+const upBlurTileFn = (s) => (tile, tw, th) => {
+  const b = boxBlurWhole(tile, tw, th);
+  const out = new Float32Array(tw * s * th * s);
+  for (let y = 0; y < th * s; y++) {
+    for (let x = 0; x < tw * s; x++) out[y * tw * s + x] = b[Math.floor(y / s) * tw + Math.floor(x / s)];
+  }
+  return out;
+};
+
+test('scale 2: output is 2× the raster and seamless across tiles', async () => {
+  const w = 300, h = 220, s = 2;
+  const img = randomImage(w, h, 11);
+  const whole = upBlurTileFn(s)(img, w, h);
+  const tiled = await runTiled(upBlurTileFn(s), img, w, h, { tileSize: 128, overlap: 16, scale: s });
+  assert.equal(tiled.length, w * s * h * s);
+  let maxDiff = 0;
+  for (let y = 4; y < h * s - 4; y++) {
+    for (let x = 4; x < w * s - 4; x++) {
+      maxDiff = Math.max(maxDiff, Math.abs(whole[y * w * s + x] - tiled[y * w * s + x]));
+    }
+  }
+  assert.ok(maxDiff < 0.5, `max seam deviation ${maxDiff} too large`);
+});
+
+test('scale 3 single-tile path crops the upsampled tile exactly', async () => {
+  const w = 40, h = 30, s = 3;
+  const img = randomImage(w, h, 13);
+  const nearest = (tile, tw, th) => {
+    const out = new Float32Array(tw * s * th * s);
+    for (let y = 0; y < th * s; y++) {
+      for (let x = 0; x < tw * s; x++) out[y * tw * s + x] = tile[Math.floor(y / s) * tw + Math.floor(x / s)];
+    }
+    return out;
+  };
+  const out = await runTiled(nearest, img, w, h, { tileSize: 64, overlap: 8, scale: s });
+  assert.equal(out.length, w * s * h * s);
+  for (let y = 0; y < h * s; y++) {
+    for (let x = 0; x < w * s; x++) {
+      assert.equal(out[y * w * s + x], img[Math.floor(y / s) * w + Math.floor(x / s)]);
+    }
+  }
+});
+
+test('a tileFn whose output size disagrees with scale fails loudly', async () => {
+  const img = randomImage(40, 30, 3);
+  await assert.rejects(
+    () => runTiled((t) => t, img, 40, 30, { tileSize: 64, overlap: 8, scale: 2 }),
+    /expected 1×128×128/);
+});
+
+test('padValue fills the area beyond the raster', async () => {
+  const img = randomImage(40, 30, 4);
+  let sawNaN = false;
+  await runTiled((t) => { sawNaN = Number.isNaN(t[t.length - 1]); return t; }, img, 40, 30,
+    { tileSize: 64, overlap: 8, padValue: NaN });
+  assert.ok(sawNaN);
+});

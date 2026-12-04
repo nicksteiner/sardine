@@ -39,109 +39,146 @@ export const COLORBLIND_MATRICES = {
 };
 
 /**
- * Freeman-Durden 3-component decomposition (per-pixel).
+ * Freeman-Durden three-component decomposition of one pixel.
  *
- * Decomposes the 3×3 covariance matrix into:
- *   Ps — surface (single-bounce Bragg)
- *   Pd — double-bounce (dihedral)
- *   Pv — volume (random canopy)
+ * Freeman & Durden 1998 (IEEE TGRS 36(3), 963–973), solved as in PolSARpro's
+ * `freeman_decomposition`. The model, with reflection symmetry assumed:
  *
- * Uses the random-dipole-cloud volume model (Freeman & Durden 1998, IEEE TGRS).
+ *   <|SHH|²>     = fs·|β|² + fd·|α|² + fv
+ *   <|SVV|²>     = fs      + fd      + fv
+ *   <SHH·SVV*>   = fs·β    + fd·α    + fv/3
+ *   <|SHV|²>     =                     fv/3
  *
- * @param {number} c11 - <|SHH|²>      (HHHH)
- * @param {number} c22 - <|SHV|²>      (HVHV)
- * @param {number} c33 - <|SVV|²>      (VVVV)
- * @param {number} c13re - Re(<SHH·SVV*>) (Re(HHVV))
- * @param {number} c13im - Im(<SHH·SVV*>) (Im(HHVV))
- * @returns {{Ps: number, Pd: number, Pv: number}}
+ * so the volume term comes straight from cross-pol (fv = 3·<|SHV|²>), and the
+ * remaining three equations hold four unknowns. The sign of the residual
+ * Re<SHH·SVV*> picks the dominant mechanism and fixes one of them: α = −1
+ * (surface dominant) or β = 1 (double-bounce dominant).
+ *
+ *   Ps = fs·(1 + |β|²)    Pd = fd·(1 + |α|²)    Pv = 8·fv/3
+ *
+ * Ps + Pd + Pv equals the span <|SHH|²> + 2<|SHV|²> + <|SVV|²> exactly.
+ *
+ * Two departures from the paper, both for pixels the model cannot fit:
+ *  - volume larger than a co-pol power (negative residual): all of the span is
+ *    reported as volume, so power is conserved (PolSARpro reports 8·fv/3 there);
+ *  - |<SHH·SVV*>|² > <|SHH|²>·<|SVV|²> after volume removal (not a realisable
+ *    covariance): the cross term is scaled back onto the limit, as PolSARpro does.
+ *
+ * @param {number} c11 - <|SHH|²>          (HHHH)
+ * @param {number} c22 - <|SHV|²>          (HVHV)
+ * @param {number} c33 - <|SVV|²>          (VVVV)
+ * @param {number} c13re - Re<SHH·SVV*>    (Re HHVV)
+ * @param {number} c13im - Im<SHH·SVV*>    (Im HHVV)
+ * @returns {{Ps: number, Pd: number, Pv: number}} surface, double-bounce, volume power
  */
-function freemanDurden(c11, c22, c33, c13re, c13im) {
+export function freemanDurden(c11, c22, c33, c13re, c13im) {
   const span = c11 + 2 * c22 + c33;
-  if (span <= 1e-20) return { Ps: 0, Pd: 0, Pv: 0 };
+  if (!(span > 1e-20)) return { Ps: 0, Pd: 0, Pv: 0 };
 
-  // Volume: random dipole cloud model
-  // Cv_22 = fv/4 → fv = 4·C22
-  // Cv_11 = Cv_33 = fv/2, Cv_13 = fv/4
-  // Volume power in span: fv/2 + 2·fv/4 + fv/2 = 3fv/2
-  const fv = 4 * c22;
+  const fv = 3 * c22;
+  const hh = c11 - fv;
+  const vv = c33 - fv;
+  if (hh <= 0 || vv <= 0) return { Ps: 0, Pd: 0, Pv: span };
 
-  // Residual co-pol after removing volume contribution
-  const c11r = c11 - fv / 2;     // C11 - 2·C22
-  const c33r = c33 - fv / 2;     // C33 - 2·C22
-  const c13r_re = c13re - c22;   // Re(C13) - C22  (fv/4 = C22)
-  const c13r_im = c13im;
-
-  let Ps, Pd, Pv;
-
-  if (c11r <= 0 || c33r <= 0) {
-    // Volume over-estimated — assign all power to volume
-    return { Ps: 0, Pd: 0, Pv: span };
+  let re = c13re - c22;   // fv/3
+  let im = c13im;
+  let mag2 = re * re + im * im;
+  const limit = hh * vv;
+  if (mag2 > limit) {
+    const k = Math.sqrt(limit / mag2);
+    re *= k;
+    im *= k;
+    mag2 = limit;
   }
 
-  const c13r_sq = c13r_re * c13r_re + c13r_im * c13r_im;
-  const det = c11r * c33r;
-
-  if (c13r_re >= 0) {
-    // Surface dominant: fix α = -1
-    // Ps from C33 residual, Pd from remainder
-    Ps = c33r;
-    Pd = (det > c13r_sq) ? c11r - c13r_sq / c33r : 0;
+  let Ps, Pd;
+  if (re >= 0) {
+    // Surface dominant, α = −1
+    const fd = (limit - mag2) / (hh + vv + 2 * re);
+    const fs = vv - fd;
+    const bRe = (fd + re) / fs;
+    const bIm = im / fs;
+    Ps = fs * (1 + bRe * bRe + bIm * bIm);
+    Pd = 2 * fd;
   } else {
-    // Double-bounce dominant: fix β = 1
-    // Pd from C11 residual, Ps from remainder
-    Pd = c11r;
-    Ps = (det > c13r_sq) ? c33r - c13r_sq / c11r : 0;
+    // Double-bounce dominant, β = 1
+    const fs = (limit - mag2) / (hh + vv - 2 * re);
+    const fd = vv - fs;
+    const aRe = (re - fs) / fd;
+    const aIm = im / fd;
+    Pd = fd * (1 + aRe * aRe + aIm * aIm);
+    Ps = 2 * fs;
   }
 
-  if (Ps < 0) Ps = 0;
-  if (Pd < 0) Pd = 0;
-  Pv = span - Ps - Pd;
-  if (Pv < 0) Pv = 0;
-
-  return { Ps, Pd, Pv };
+  return { Ps: Math.max(Ps, 0), Pd: Math.max(Pd, 0), Pv: (8 * fv) / 3 };
 }
 
 /**
- * Compute Freeman-Durden RGB bands for an entire tile.
+ * Pauli powers of one pixel from the covariance terms.
  *
- * Standard convention: R = Pd (double-bounce, red in urban areas),
- *                      G = Pv (volume, green in forests),
- *                      B = Ps (surface, blue over water / bare soil).
+ *   |SHH − SVV|²/2 = (C11 + C33 − 2·Re C13)/2    even bounce
+ *   2·|SHV|²       = 2·C22                        volume / rotated dihedral
+ *   |SHH + SVV|²/2 = (C11 + C33 + 2·Re C13)/2    odd bounce
+ *
+ * The three sum to the span. Noise-subtracted GCOV can push a difference
+ * slightly below zero; those are clamped.
+ *
+ * @returns {{dbl: number, vol: number, odd: number}}
+ */
+export function pauliPowers(c11, c22, c33, c13re) {
+  const co = c11 + c33;
+  return {
+    dbl: Math.max((co - 2 * c13re) / 2, 0),
+    vol: 2 * c22,
+    odd: Math.max((co + 2 * c13re) / 2, 0),
+  };
+}
+
+/**
+ * Run a per-pixel decomposition over a tile.
+ * R = double-bounce, G = volume, B = surface — the usual colour convention.
+ * Pixels with no co-pol/cross-pol data stay 0 (nodata).
  *
  * @param {Object} bands - {HHHH, HVHV, VVVV, HHVV_re, HHVV_im} Float32Arrays
+ * @param {(c11, c22, c33, re, im) => [number, number, number]} pixel
  * @returns {{R: Float32Array, G: Float32Array, B: Float32Array}}
  */
-function computeFreemanDurdenRGB(bands) {
+function decomposeTile(bands, pixel) {
   const hh = bands['HHHH'];
   const hv = bands['HVHV'];
   const vv = bands['VVVV'];
   const re = bands['HHVV_re'];
   const im = bands['HHVV_im'];
   const n = hh.length;
-
   const R = new Float32Array(n);
   const G = new Float32Array(n);
   const B = new Float32Array(n);
+  // Without the cross term there is nothing to decompose: leave the tile empty
+  // instead of drawing a power-only picture under a decomposition's name.
+  if (!hv || !vv || !re) return { R, G, B };
 
   for (let i = 0; i < n; i++) {
     const c11 = hh[i];
     const c22 = hv[i];
     const c33 = vv[i];
-    const c13re = re ? re[i] : 0;
-    const c13im = im ? im[i] : 0;
-
-    // Skip nodata: NaN or all-zero pixels
-    if (isNaN(c11) || isNaN(c22) || isNaN(c33)) continue;
-    if (c11 <= 0 && c22 <= 0 && c33 <= 0) continue;
-
-    const { Ps, Pd, Pv } = freemanDurden(c11, c22, c33, c13re, c13im);
-    R[i] = Pd;  // double-bounce → red (urban)
-    G[i] = Pv;  // volume → green (vegetation)
-    B[i] = Ps;  // surface → blue (water/soil)
+    if (!(c11 > 0) || !(c33 > 0) || !(c22 >= 0)) continue;   // nodata (0 or NaN)
+    const out = pixel(c11, c22, c33, re[i] || 0, im ? im[i] || 0 : 0);
+    R[i] = out[0];
+    G[i] = out[1];
+    B[i] = out[2];
   }
-
   return { R, G, B };
 }
+
+const computeFreemanDurdenRGB = (bands) => decomposeTile(bands, (c11, c22, c33, re, im) => {
+  const { Ps, Pd, Pv } = freemanDurden(c11, c22, c33, re, im);
+  return [Pd, Pv, Ps];
+});
+
+const computePauliRGB = (bands) => decomposeTile(bands, (c11, c22, c33, re) => {
+  const { dbl, vol, odd } = pauliPowers(c11, c22, c33, re);
+  return [dbl, vol, odd];
+});
 
 /**
  * SAR composite preset definitions
@@ -158,44 +195,14 @@ export const SAR_COMPOSITES = {
       B: { dataset: 'VVVV' },
     },
   },
-  'pauli-power': {
-    name: 'Pauli (power)',
-    description: 'Approx Pauli decomposition from power data',
-    // Hidden 2026-07-29: power-only approximation omits the Re(HHVV) cross
-    // term that carries the double-bounce/surface phase discrimination.
-    // See docs-internal/RADAR_AUDIT_2026-07-29.md (D1). Re-enable with the full
-    // covariance formulation.
-    hidden: true,
+  'pauli': {
+    name: 'Pauli',
+    description: 'Pauli basis from the full covariance: even bounce / volume / odd bounce',
     required: ['HHHH', 'HVHV', 'VVVV'],
-    channels: {
-      R: {
-        formula: (bands) => {
-          const hh = bands['HHHH'];
-          const vv = bands['VVVV'];
-          const result = new Float32Array(hh.length);
-          for (let i = 0; i < hh.length; i++) {
-            result[i] = Math.abs(hh[i] - vv[i]);
-          }
-          return result;
-        },
-        datasets: ['HHHH', 'VVVV'],
-        label: '|HH−VV|',
-      },
-      G: { dataset: 'HVHV' },
-      B: {
-        formula: (bands) => {
-          const hh = bands['HHHH'];
-          const vv = bands['VVVV'];
-          const result = new Float32Array(hh.length);
-          for (let i = 0; i < hh.length; i++) {
-            result[i] = hh[i] + vv[i];
-          }
-          return result;
-        },
-        datasets: ['HHHH', 'VVVV'],
-        label: 'HH+VV',
-      },
-    },
+    requiredComplex: ['HHVV'],
+    computeAll: true,
+    formula: computePauliRGB,
+    channelLabels: { R: '|HH−VV|²/2', G: '2·|HV|²', B: '|HH+VV|²/2' },
   },
   'dual-pol-v': {
     name: 'VV / VH / VV÷VH',
@@ -243,12 +250,7 @@ export const SAR_COMPOSITES = {
   },
   'freeman-durden': {
     name: 'Freeman-Durden',
-    description: 'Double-bounce / Volume / Surface decomposition',
-    // Hidden 2026-07-29: the volume model deviates from Freeman & Durden 1998
-    // (uses fv = 4·C22 / co-pol subtraction 2·C22 instead of fv = 3·C22 /
-    // subtraction 3·C22) and the surface/double-bounce split is a heuristic,
-    // not the published solution. See docs-internal/RADAR_AUDIT_2026-07-29.md (C5).
-    hidden: true,
+    description: 'Three-component model fit: double-bounce / volume / surface power',
     required: ['HHHH', 'HVHV', 'VVVV'],
     requiredComplex: ['HHVV'],
     computeAll: true,
@@ -294,26 +296,44 @@ export function autoSelectComposite(availableDatasets) {
 }
 
 /**
+ * The dataset a freshly opened GCOV file should show first.
+ *
+ * Frequency A: the full-resolution grid, and where quad-pol covariance lives.
+ * Frequency B is not offered as a choice — the loaders draw overview zoom from
+ * it automatically (attachCoarseOverview in nisar-loader.js), so opening on A
+ * is as quick as B used to be and still resolves to full detail on zoom.
+ *
+ * @param {Array<{frequency: string, polarization: string}>} datasets
+ * @returns {Object|undefined} one of `datasets`
+ */
+export function pickDefaultDataset(datasets) {
+  return datasets.find(d => d.frequency === 'A' && d.polarization === 'HHHH')
+    || datasets.find(d => d.frequency === 'A')
+    || datasets[0];
+}
+
+/**
  * Get the list of available composites for a set of polarizations.
+ *
+ * Pass `frequency` to list only what that one frequency can form: a composite
+ * reads all its terms from a single grid, and NISAR's two frequencies often
+ * carry different terms (quad-pol covariance on A, dual-pol on B). Presets that
+ * need a complex off-diagonal term are listed only when the term is there.
+ *
  * @param {Array<{frequency: string, polarization: string}>} availableDatasets
+ * @param {string} [frequency]
  * @returns {Array<{id: string, name: string, description: string}>}
  */
-export function getAvailableComposites(availableDatasets) {
-  const pols = new Set(availableDatasets.map(d => d.polarization));
+export function getAvailableComposites(availableDatasets, frequency) {
+  const pols = new Set(availableDatasets
+    .filter(d => frequency == null || d.frequency === frequency)
+    .map(d => d.polarization));
 
   return Object.entries(SAR_COMPOSITES)
-    .filter(([, preset]) => !preset.hidden && preset.required.every(p => pols.has(p)))
-    .map(([id, preset]) => {
-      // Flag composites that need complex (off-diagonal) terms not yet confirmed
-      const needsComplex = preset.requiredComplex && preset.requiredComplex.length > 0;
-      const hasComplex = !needsComplex || preset.requiredComplex.every(p => pols.has(p));
-      return {
-        id,
-        name: preset.name,
-        description: preset.description,
-        needsComplex: needsComplex && !hasComplex,
-      };
-    });
+    .filter(([, preset]) => !preset.hidden
+      && preset.required.every(p => pols.has(p))
+      && (preset.requiredComplex || []).every(p => pols.has(p)))
+    .map(([id, preset]) => ({ id, name: preset.name, description: preset.description }));
 }
 
 /**

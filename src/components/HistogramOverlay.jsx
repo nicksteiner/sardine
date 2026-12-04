@@ -27,10 +27,11 @@ const DPR = typeof window !== 'undefined' ? (window.devicePixelRatio || 1) : 1;
 /**
  * Derive legend labels from the composite preset.
  * e.g. 'hh-hv-vv' → {R:'HHHH', G:'HVHV', B:'VVVV'}
- *      'pauli-power' → {R:'|HH−VV|', G:'HVHV', B:'HH+VV'}
+ *      'freeman-durden' → {R:'Pd (dbl-bounce)', G:'Pv (volume)', B:'Ps (surface)'}
  */
 function getChannelLabels(compositeId) {
   const preset = compositeId && SAR_COMPOSITES[compositeId];
+  if (preset?.channelLabels) return preset.channelLabels;
   if (!preset?.channels) return { R: 'R', G: 'G', B: 'B' };
   const labels = {};
   for (const ch of ['R', 'G', 'B']) {

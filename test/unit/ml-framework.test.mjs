@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 
 import {
   validateManifest, deserializeManifest, serializeManifest,
-  manifestFromOnnxMetadata, SARDINE_MODEL_SCHEMA_VERSION,
+  manifestFromOnnxMetadata, manifestDefaults, SARDINE_MODEL_SCHEMA_VERSION,
 } from '../../src/ml/manifest.js';
 import {
   runModel, applyTransform, createModelRegistry, buildHeadManifest, builtinManifests,
@@ -280,4 +280,18 @@ test('manifestFromOnnxMetadata maps Deepness conventions', () => {
   assert.equal(validateManifest(m).valid, false);
   m['mlm:artifacts'] = [{ href: 'https://example.com/model.onnx' }];
   assert.equal(validateManifest(m).valid, true);
+});
+
+test('sardine:scale: validated, enhancement-only, defaults to 1', () => {
+  const sr = builtinManifests().find((m) => m.id === 'sar-sr-x2-l');
+  assert.ok(sr, 'sar-sr-x2-l is a builtin');
+  assert.equal(manifestDefaults(sr).scale, 2);
+  assert.equal(manifestDefaults(sr).nodata, -9999);
+  assert.equal(manifestDefaults(builtinManifests()[0]).nodata, null);
+  assert.equal(manifestDefaults(builtinManifests()[0]).scale, 1);
+
+  assert.match(validateManifest({ ...sr, 'sardine:scale': 2.5 }).errors.join(), /integer 1–8/);
+  assert.match(validateManifest({ ...sr, 'sardine:nodata': NaN }).errors.join(), /sardine:nodata/);
+  const ice = builtinManifests().find((m) => m.id === 'river-ice-unet-l');
+  assert.match(validateManifest({ ...ice, 'sardine:scale': 2 }).errors.join(), /requires the enhancement task/);
 });

@@ -22,8 +22,10 @@ import { BitmapLayer } from '@deck.gl/layers';
 
 const MAP_VIEW = new MapView({ id: 'overview-map', repeat: true });
 
-// Dark basemap tiles (CartoDB dark-matter, no API key needed)
-const BASEMAP_URL = 'https://basemaps.cartocdn.com/dark_nolabels/{z}/{x}/{y}@2x.png';
+// Dark basemap tiles (Esri World Dark Gray Base — keyless; note {z}/{y}/{x} order).
+// CARTO's dark_nolabels raster tiles now serve an "API KEY REQUIRED" watermark.
+const BASEMAP_URL = 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}';
+const BASEMAP_MAX_ZOOM = 16;
 
 export function OverviewMap({ wgs84Bounds, visible = false, onToggle, cmrFootprints = null, onSelectFootprint = null, onViewBoundsChange = null }) {
   const containerRef = useRef(null);
@@ -88,7 +90,7 @@ export function OverviewMap({ wgs84Bounds, visible = false, onToggle, cmrFootpri
       id: 'overview-basemap',
       data: BASEMAP_URL,
       minZoom: 0,
-      maxZoom: 19,
+      maxZoom: BASEMAP_MAX_ZOOM,
       tileSize: 256,
       renderSubLayers: (props) => {
         const { boundingBox } = props.tile;

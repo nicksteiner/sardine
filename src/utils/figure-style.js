@@ -25,58 +25,65 @@ const SANS  = FONTS.body;    // 'IBM Plex Sans'
 const MONO  = FONTS.mono;    // numerics
 const TITLE = FONTS.display; // 'Space Grotesk'
 
+// Publication figures use ONE face. Every journal artwork guide asks for
+// Helvetica or Arial (Nature: "sans-serif, preferably Helvetica or Arial";
+// Science, AGU, Elsevier the same), and system faces keep the SVG's live text
+// portable — a web font is not installed on the art editor's machine. Their
+// figures are tabular, so a mono face buys nothing for numerals.
+const JOURNAL = "Helvetica, Arial, 'Liberation Sans', 'Nimbus Sans', sans-serif";
+
 // ── Publication (light) — the default ───────────────────────────────────────
-// Forward-looking, not stuffy: a warm near-white ground instead of clinical
-// #fff, ink that's a very dark desaturated slate rather than dead black, ONE
-// confident accent (a deep teal-ink) used sparingly for the scale bar and
-// active marks, and restraint achieved through composition — open chrome,
-// generous type in a modern grotesk — not through greyscale timidity. Reads
-// like a Distill/modern-RSE figure, not a 1995 journal PDF.
+// Set to journal artwork rules (Nature "Guide to preparing final artwork",
+// Elsevier artwork sizing, AGU graphic requirements — reviewed 2026-12):
+// white page, black ink, one Helvetica/Arial face at 5–7 pt at the stated
+// final width, regular weight, 0.5 pt rules. Chrome sits in MARGINS around the
+// image (axes left/bottom, colour bar right, legend and credit below) instead
+// of on it — nothing overprints the data except the scale bar and user marks.
 export const PUBLICATION = Object.freeze({
   id: 'publication',
 
-  // Canvas / raster background — shows through the SAR raster wherever it is
-  // masked (nodata / off-swath). A neutral LIGHT GRAY, not white: white nodata
-  // reads as a bright valid pixel in a dB colormap and hides the scene
-  // footprint, whereas light gray says "outside the data" and frames the swath.
-  // This is the SAR/InSAR figure convention (matplotlib set_bad, GMT, QGIS).
-  background: '#e9e7e2',
+  // 'margins': the export canvas grows gutters for chrome. 'overlay' (dark):
+  // chrome is drawn on the image, as on screen.
+  layout: 'margins',
 
-  // Ink — text sits directly on the imagery, so it is pure BLACK with a WHITE
-  // HALO (map-label casing). This is the highest-impact legibility choice: black
-  // reads on light ground, the halo carries it over dark pixels too — the USGS /
-  // Ordnance Survey / GMT convention. With halos there is no need for a muted
-  // hierarchy; everything is black, size and weight carry the hierarchy instead.
-  ink:        '#000000', // all text over imagery
-  inkSoft:    '#000000', // (kept black — halo makes graying unnecessary)
+  // Page is white. `background` is the NO-DATA ground, confined to the map
+  // frame: a neutral light gray, because white no-data reads as a bright valid
+  // pixel in a dB ramp and hides the scene footprint (matplotlib set_bad, GMT).
+  page: '#ffffff',
+  background: '#d9d9d9',
+
+  ink:        '#000000',
+  inkSoft:    '#000000',
   inkMuted:   '#000000',
-  hairline:   '#1a1c22', // axes / colorbar frame — near-black hairline
-  gridLine:   'rgba(0,0,0,0.06)', // barely-there coordinate grid
-  accent:     '#0f766e', // deep teal — scale bar, active marks (one accent only)
+  hairline:   '#000000', // neatline, ticks, colour-bar keyline
+  gridLine:   'rgba(0,0,0,0.4)', // optional gridlines, 0.25 pt, clipped to the frame
+  accent:     '#000000', // chrome carries no colour: colour implies data
 
-  // Text halo (label casing). halo=null disables it (dark preset). Modern soft
-  // casing: thin-ish, round-joined, slightly translucent — reads like a Mapbox /
-  // Apple-Maps label glow rather than a hard GIS sticker. Drawn UNDER the fill.
-  halo:        'rgba(255,255,255,0.85)',
-  haloWidthEm: 0.14,
+  // Halo only for text that must sit ON pixels (scale-bar label, mark
+  // readouts): thin, opaque. Margin text is drawn without it.
+  halo:        'rgba(255,255,255,1)',
+  haloWidthEm: 0.06,
 
-  // Chrome geometry: OPEN, no boxes.
-  panelFill:   null,  // null → draw no background box behind scale bar/colorbar/coords
+  panelFill:   null,
   panelStroke: null,
-  borderStyle: 'none', // no figure frame — modern figures breathe to the edge
-  borderColor: '#2a2d35',
-  radius: 0,           // square corners; no rounded pills
+  borderStyle: 'none', // the neatline is drawn by the margin layout
+  borderColor: '#000000',
+  radius: 0,
 
-  // Type — modern grotesk for labels/titles, mono only for numerics
-  fontLabel:   SANS,
-  fontTitle:   TITLE,
-  fontNumeric: MONO,
+  fontLabel:   JOURNAL,
+  fontTitle:   JOURNAL,
+  fontNumeric: JOURNAL,
+  // Regular weight throughout; bold is reserved for the panel letter.
+  weightTitle: 400,
+  weightNumeric: 400,
 
-  // RGB legend swatches follow the display guns, tuned slightly warmer/deeper
-  // than primary CSS colors so they sit on warm paper without vibrating.
-  channelColors: { R: '#c8402f', G: '#2e9e4f', B: '#2668c4' },
+  cornerCoords: false,   // replaced by labelled axes
+  letterSpacedCredit: false,
 
-  // Branding off by default in figures.
+  // Legend swatches follow the display guns; the key never relies on hue
+  // alone — each row carries its R/G/B letter in black.
+  channelColors: { R: '#d62728', G: '#2ca02c', B: '#1f77b4' },
+
   branding: false,
 });
 
@@ -84,6 +91,8 @@ export const PUBLICATION = Object.freeze({
 export const DARK_FIGURE = Object.freeze({
   id: 'dark',
 
+  layout: 'overlay',
+  page: '#0a1628',
   background: '#0a1628',
 
   ink:        '#e8edf5',
@@ -108,6 +117,11 @@ export const DARK_FIGURE = Object.freeze({
   fontLabel:   SANS,
   fontTitle:   TITLE,
   fontNumeric: MONO,
+  weightTitle: 600,
+  weightNumeric: 500,
+
+  cornerCoords: true,
+  letterSpacedCredit: true,
 
   channelColors: { R: '#ff5c5c', G: '#3ddc84', B: '#4ea8ff' },
 
@@ -155,7 +169,7 @@ const BODY_NOMINAL = 12;   // the reference "body" px used throughout draw* help
 const BODY_DIVISOR = 32;   // body text = shortEdge / 32  (~3.1% of short edge)
 
 // Reference short-edge at which the nominal 12px renders 1:1.
-const NOMINAL_SHORT_EDGE = BODY_NOMINAL * BODY_DIVISOR; // = 336
+const NOMINAL_SHORT_EDGE = BODY_NOMINAL * BODY_DIVISOR; // = 384
 
 // Clamp so thumbnails keep legible chrome and enormous exports don't explode.
 const MIN_FACTOR = 1.0;
@@ -185,6 +199,39 @@ export function figureScale(W, H) {
  * @returns {(v:number)=>number}
  */
 export function makeScale(W, H) {
-  const factor = figureScale(W, H);
+  // Publication figures: type is set in POINTS at a declared final width, so
+  // the nominal 12 px "body" is BODY_PT whatever the canvas or its aspect.
+  const factor = _pxPerPt ? _pxPerPt * (BODY_PT / BODY_NOMINAL) : figureScale(W, H);
   return (v) => Math.round(v * factor);
+}
+
+// ── Point-based metrics (publication) ───────────────────────────────────────
+// Journals specify type at FINAL PRINTED SIZE: Nature 5–7 pt (8 pt bold panel
+// letter), Elsevier 7 pt, AGU 8 pt (6 pt GRL). The short-edge rule above made
+// body text 5.9 pt at single column but 12 pt at double column for the same
+// export. With a declared final width, 1 pt = outputWidthPx / widthPt.
+
+/** Column widths offered in the Publish panel (mm). Nature: 89 / 120 / 183. */
+export const FINAL_WIDTHS_MM = Object.freeze({ single: 89, onehalf: 120, double: 183 });
+export const DEFAULT_FINAL_WIDTH_MM = FINAL_WIDTHS_MM.double;
+const BODY_PT = 7;
+
+let _pxPerPt = 0; // 0 → legacy size-proportional scaling (dark theme)
+
+/** Width of the final figure in points. */
+export function finalWidthPt(finalWidthMm = DEFAULT_FINAL_WIDTH_MM) {
+  return (finalWidthMm / 25.4) * 72;
+}
+
+/**
+ * Declare the output scale for the current (synchronous) export call:
+ * device px per printed point. Pass 0 to return to size-proportional scaling.
+ */
+export function setFigurePxPerPt(pxPerPt) {
+  _pxPerPt = pxPerPt > 0 ? pxPerPt : 0;
+}
+
+/** Device px for a length in printed points (0 when no final width is set). */
+export function pt(v) {
+  return v * _pxPerPt;
 }

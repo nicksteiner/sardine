@@ -5,6 +5,147 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Super-resolution ×2 model (`sar-sr-x2-l`)** in the Models panel: a 335k-parameter
+  SAR-native net (1.3 MB ONNX, shipped with the app) trained self-supervised on NISAR
+  GCOV multilook pairs. Runs on the active band of the ROI and shows input and output
+  side by side on one stretch; click the pair to enlarge. On held-out rivers it beats
+  bicubic by 4–8% RMSE in dB (1.80 vs 1.88 for 20 m→10 m, 1.26 vs 1.36 for 40 m→20 m):
+  it sharpens structure a multilook blurred and cannot recover speckle-scale detail.
+  Train/export with `tools/train_sar_sr.py`; `npm run test:model` checks it in-browser.
+- **Enhance ×4 (`real-esrgan-x4`)**: Real-ESRGAN compact (BSD-3, 5 MB ONNX) wrapped for
+  one band and treated as an image: the ROI is stretched 1–99% to [0, 1] in the domain
+  the viewer shows (dB or raw, via the new `display` transform and `sardine:normalize`),
+  enhanced, and mapped back to source units. Suits optical rasters; on SAR it invents
+  texture and is not for reading backscatter. Export: `tools/export_realesrgan_onnx.py`.
+- Model manifests gain `sardine:scale` (integer output upsampling, enhancement task
+  only) and `sardine:nodata` (finite sentinel the ONNX backend substitutes for NaN and
+  pads tiles with — NaN-testing ops are unreliable on the WebGPU provider) and
+  `sardine:levelDb` (ROI median is shifted to this dB level for the run and back after,
+  so DN-scaled rasters are not clipped); the tiled
+  runner blends scaled tiles.
+- **Polarimetric decompositions are back, computed from the full covariance.** Two
+  entries in the RGB Composite menu on quad-pol GCOV with `isFullCovariance`:
+  **Pauli** — |HH−VV|²/2, 2|HV|², |HH+VV|²/2 using Re⟨HH·VV*⟩ — and **Freeman-Durden**
+  — the 1998 three-component fit (fv = 3⟨|HV|²⟩, α = −1 / β = 1 branch on the sign of
+  the residual Re⟨HH·VV*⟩), R = double-bounce, G = volume, B = surface. Both conserve
+  span. They replace the power-only Pauli and the mis-scaled Freeman-Durden hidden in
+  the July 2026 radar audit (C5/D1). Deep links: `comp=pauli`, `comp=freeman-durden`
+
+### Changed
+- **Speckle filter ENL follows the zoom level.** The on-screen filter used a fixed ENL
+  of 4. An overview has many more looks, so Lee, Enhanced Lee and Gamma-MAP read real
+  texture as speckle there and smoothed like a boxcar. ENL is now estimated from the tiles
+  on screen, one value per zoom level (`src/utils/enl-estimate.js`): the upper quartile of
+  mean²/variance over 16×16 windows, the median across tiles, snapped to half-octave
+  steps. Falls back to 4 when the data is not power. Export still uses ENL 4.
+- **Speckle filter kernel defaults to 3×3** (was 7×7), in the app and in the layer and
+  filter function defaults.
+- **GCOV: the selected frequency takes over one zoom level sooner.** Overview tiles still
+  come from the coarser frequency, but only while it is decimated at least 2×
+  (`COARSE_MIN_DECIMATION` in `nisar-loader.js`); the level that showed frequency B at 1:1
+  now reads frequency A, at up to 4× the chunk reads for that level.
+- The Composite menu lists what the **selected frequency** can form (it used to pool
+  both frequencies, offering HH/HV/VV on a dual-pol frequency B with an empty channel),
+  and a decomposition only when the complex `HHVV` term is present
+- **GCOV opens on frequency A, with frequency B as its overview.** The A/B selector is
+  gone for GCOV (GUNW keeps it). Tiles no finer than B's grid are drawn from B, zoomed-in
+  tiles, pixel values and exports from A — single-band and RGB, local file and URL.
+  A full-extent RGB tile of a 31824×31680 scene went from 11.7k chunk reads (3.4 GB) to
+  192 (52 MB). B is a different sub-band: mean backscatter differed by ≈0.1 dB on the scene
+  measured. The status log names the overview source. `?freq=B` links still open B alone
+- RGB/viewport histograms read at most 16 chunks per sample tile (`getRGBTile` `maxChunks`);
+  at full extent they previously inflated the whole file per recompute
+- Speckle filter dropdown restored in the display panel (hidden since March)
+- **Publication figures follow journal artwork rules** (reviewed against the Nature final
+  artwork guide and Elsevier/AGU sizing). One Helvetica/Arial face, regular weight, set in
+  points at a chosen **final width** (new Publish control: 89 / 120 / 183 mm; body 7 pt,
+  ticks 6 pt, credit 5 pt) instead of a fraction of the canvas short edge. Chrome moved
+  off the image into margins: labelled axes in km (`x (km)`, `Easting (km)` for UTM;
+  degrees with hemisphere letters for geographic and basemap views), colour bar with
+  round ticks and a quantity title (`γ⁰ HH (dB)` for GCOV), RGB key and credit below.
+  White page, grey no-data inside a 0.5 pt neatline, black cased scale bar, true minus
+  signs, `−22 to −4 dB` ranges, no exponent notation, `HH` not `HHHH`. Corner coordinates
+  removed; gridlines are now opt-in (default is ticks). A warning is logged when a PNG
+  falls under 300 dpi at the chosen width. The dark (presentation) theme keeps its
+  on-image layout and brand faces but shares the number formatting
+- Scene Collection filters: `key:value` tags are grouped into one dropdown per key
+  (collapsible *Filters* block) instead of a chip per value, tags that cannot narrow the
+  list are dropped, scene rows show at most three bare-value tags, and the list is taller.
+  A 25-chip tag wall had pushed the scene list out of the panel
+- On-screen composite tiles average the complex cross term over the same sub-samples
+  as the power bands (it was a single centre sample against multilooked powers)
+
+### Fixed
+- **On-screen speckle filter blanked the image.** The filter pass ran with deck.gl's
+  alpha blending still enabled and wrote alpha 0, so nothing reached the filtered texture
+  and the layer drew as all nodata. The pass now sets its own GL state (and restores it)
+  and writes alpha 1. It also skips the NaN sentinel: averaging it into a kernel blanked
+  every valid pixel within reach of a nodata pixel.
+- **Speckle filter tile seams.** Each tile was filtered on its own texture, so kernels
+  stopped at the tile edge and boundaries showed. Tiles now borrow a margin from their
+  loaded same-zoom neighbours before filtering (`src/layers/tile-halo.js`), and map tiles
+  clipped at the image edge are filtered with wider-spaced taps so the kernel covers the
+  same ground as on their neighbours.
+- **GPU speckle filter on export never ran.** The WebGPU filter shader used a constant
+  NaN as its nodata marker, which WGSL rejects, so the shader failed to compile; WebGPU
+  reports that asynchronously instead of throwing, and the filtered bands read back as
+  all zeros with no CPU fallback. The shader now uses 0 for nodata (NaN is replaced
+  before upload), and every WebGPU compute call checks error scopes so a GPU error
+  reaches the CPU fallback.
+- **WebGPU device loss**: filter pipelines are cached per device (a pipeline from a lost
+  device was reused on its replacement), a replaced device's late loss callback no longer
+  drops the new one, and concurrent first calls share one device. A null
+  high-performance adapter now retries with the default adapter.
+- GPU histogram adds each workgroup's bins straight into one 256-bin buffer: the
+  scratch buffer four times the input size, its zero-fill upload and the third pass are
+  gone.
+- ONNX Runtime's WebGPU provider asks for the high-performance adapter.
+- `npm run test:webgpu` runs the compute paths in headless Chrome against the CPU
+  implementations (software adapter by default, `--hardware` for the real GPU).
+- RGB composite on frequency B read frequency A's rasters onto B's grid (the loader took
+  the largest 2-D shape in the file regardless of the requested frequency)
+- dB toggle in global scope left the ratio channel (HH÷HV, VV÷VH) at linear contrast
+  limits while R and G went to dB
+- **Streaming reader dropped whole symbol-table nodes past the metadata window.** HDF5
+  allocates a group's SNODs as the group grows, so one node of an early group can sit
+  gigabytes into the file (NISAR GCOV `grids/frequencyA`: `mask`, `numberOfLooks`,
+  `numberOfSubSwaths`, `projection` live in a node written after the rasters). The
+  in-buffer B-tree walker skipped such nodes silently and returned a partial listing
+  that looked complete. The group is now re-enumerated over range requests whenever any
+  node is outside the buffer. Visible symptom: `projection` was never found, the loader
+  fell back to EPSG:4326 over a UTM grid, `bbox=` links reported "region does not
+  intersect", and Basemap mode crashed MapLibre with "Invalid LngLat latitude value"
+- **Flood scenes loaded washed out (looked like nothing loaded).** Noise-subtracted GCOV
+  clamps below-noise water pixels to ~1e-14 (−135 dB); on a flood scene those are several
+  percent of the pixels, so the 2–98 % auto-stretch put its low end at −132 dB. Power below
+  −60 dB is now left out of dB statistics (CPU and WebGPU histogram paths)
+- Basemap view kept the previous source's tiles when the source changed (single band →
+  RGB composite came up solid white); the tile layer is now re-keyed per source
+- GUNW opened after another scene inherited that scene's contrast range and drew as one
+  flat colour; a dB flip during a load no longer stretches to the outgoing image
+- `bbox=` deep links in Basemap mode fitted the whole scene instead of the region
+  (MapViewer ignores the file-CRS view centre); the map now fits the link's bbox once
+
+### Added
+- **Scene collections: a tagged group of scenes in one file.** `npm run catalog -- list.md
+  --out <dir>` turns a plain list of paths (markdown headings = groups, `#tags`) into a STAC
+  ItemCollection with footprints read from each file, plus a symlink folder one `--data-dir`
+  can serve. The Scene Collection panel (now in the Data Source menu — it was unreachable)
+  filters by tag chips, groups by site, draws the filtered footprints on the overview map,
+  and opens up to four ticked scenes in the compare grid. `?catalog=<url>` links to one.
+  Tick 2–3 scenes on one grid and *RGB from ticked* stacks them into R/G/B (oldest = red;
+  click a badge to swap), for GCOV dates or GeoTIFFs. Clicking a scene loads it directly
+  and the list stays open across GCOV / GUNW / GeoTIFF picks. See `docs/SCENE_COLLECTIONS.md`
+- Compare grid streams NISAR GCOV from URLs (was GeoTIFF-only by URL) and now repaints
+  NISAR panels as tiles refine instead of leaving the coarse first pass on screen
+- **`?map=` / `?base=` deep-link parameters.** `map=0/1` turns the basemap off/on and
+  `base=positron|bright|liberty|dark` picks the style. The viewer remembers each user's
+  last basemap choice, so a link that needs the basemap must say `map=1`; Copy Link always
+  emits it
+
 ## [1.0.2] - 2026-10-13 — Nodata on real GPUs; model links
 
 ### Fixed

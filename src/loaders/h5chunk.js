@@ -324,11 +324,14 @@ function parseSymbolTableNode(reader, address, superblock, heapData) {
  * @param {Uint8Array} heapData - Local heap data for name resolution
  * @returns {Array} - Flat list of SNOD entries
  */
-function walkGroupBTree(reader, address, superblock, heapData, visited) {
+function walkGroupBTree(reader, address, superblock, heapData, visited, state = null) {
   if (!visited) visited = new Set();
   const results = [];
   try {
-    if (address >= reader.view.byteLength) return results;
+    // A B-tree node past the prefetched buffer cannot be walked here. Flag it
+    // so the caller re-enumerates the whole group over range requests rather
+    // than returning a partial child list that looks complete.
+    if (address >= reader.view.byteLength) { if (state) state.truncated = true; return results; }
     if (visited.has(address)) return results; // cycle detection
     visited.add(address);
 
@@ -355,6 +358,13 @@ function walkGroupBTree(reader, address, superblock, heapData, visited) {
           // Restore reader position after SNOD parsing
           reader.seek(address + 4 + 1 + 1 + 2 + superblock.offsetSize * 2 +
                        (i + 1) * superblock.offsetSize * 2);
+        } else if (state) {
+          // SNOD outside the buffer: HDF5 allocates symbol-table nodes as a
+          // group grows, so one node of an early group can land gigabytes in
+          // (NISAR GCOV grids/frequencyA: mask/numberOfLooks/projection sit
+          // in a node written after the big rasters). Skipping it silently
+          // lost the projection dataset and mislabelled UTM grids EPSG:4326.
+          state.truncated = true;
         }
       }
       // Final key
@@ -365,10 +375,12 @@ function walkGroupBTree(reader, address, superblock, heapData, visited) {
         reader.readOffset(superblock.offsetSize); // key
         const childAddr = reader.readOffset(superblock.offsetSize);
         if (childAddr < reader.view.byteLength) {
-          results.push(...walkGroupBTree(reader, childAddr, superblock, heapData, visited));
+          results.push(...walkGroupBTree(reader, childAddr, superblock, heapData, visited, state));
           // Restore position for next entry
           reader.seek(address + 4 + 1 + 1 + 2 + superblock.offsetSize * 2 +
                        (i + 1) * superblock.offsetSize * 2);
+        } else if (state) {
+          state.truncated = true;
         }
       }
     }
@@ -407,7 +419,11 @@ function enumerateGroupChildren(reader, btreeAddr, heapAddr, superblock) {
   // now would read names from a null segment and yield garbage offsets, so
   // hand the group back to the remote enumerator.
   if (heap.outOfBuffer) return NEEDS_REMOTE_HEAP;
-  return walkGroupBTree(reader, btreeAddr, superblock, heap.dataSegment);
+  // Likewise when any B-tree node or SNOD of the group lies outside the
+  // buffer: a partial listing is worse than a remote re-enumeration.
+  const state = { truncated: false };
+  const children = walkGroupBTree(reader, btreeAddr, superblock, heap.dataSegment, undefined, state);
+  return state.truncated ? NEEDS_REMOTE_HEAP : children;
 }
 
 /**

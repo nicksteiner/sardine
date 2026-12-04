@@ -45,6 +45,13 @@ function loadOrt() {
           ? `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ver}/dist/`
           : 'https://cdn.jsdelivr.net/npm/onnxruntime-web/dist/';
       }
+      // Dual-GPU laptops: without this ORT takes the browser's default
+      // adapter, which is usually the integrated GPU. Only read before the
+      // first WebGPU session. (Deprecated in favour of passing a device;
+      // revisit when bumping onnxruntime-web.)
+      if (ort.env.webgpu && ort.env.webgpu.powerPreference === undefined) {
+        ort.env.webgpu.powerPreference = 'high-performance';
+      }
       return ort;
     });
   }
@@ -151,7 +158,8 @@ export function releaseOnnxSession(manifestId) {
  * @param {Object} manifest — validated, backend "onnx"
  * @param {{bands: Float32Array[], width, height}} input — transformed bands
  * @param {Object} [opts] {signal, onProgress(phase, done, total)}
- * @returns {Promise<{kind:'raster'|'classmap', data, width, height, ep, weightsFrom}>}
+ * @returns {Promise<{kind:'raster'|'classmap', data, width, height, scale, ep, weightsFrom}>}
+ *          width/height are the OUTPUT size (input × sardine:scale).
  */
 export async function runOnnx(manifest, input, opts = {}) {
   const { signal, onProgress } = opts;
@@ -170,6 +178,42 @@ export async function runOnnx(manifest, input, opts = {}) {
   // CHW-stack the bands once.
   const chw = new Float32Array(channels * width * height);
   for (let c = 0; c < channels; c++) chw.set(bands[c], c * width * height);
+  // Level matching: a net trained on calibrated backscatter clips anything
+  // outside its dB window, so uncalibrated data (DN-scaled, 40–60 dB) came
+  // back black. Shift the ROI's median dB to the level the manifest names,
+  // run, and put the offset back on the power output.
+  let levelShiftDb = 0;
+  if (d.levelDb !== null && d.transform === 'dB' && !isClassifier) {
+    const sample = [];
+    const stride = Math.max(1, Math.floor(chw.length / 20000));
+    for (let i = 0; i < chw.length; i += stride) if (Number.isFinite(chw[i])) sample.push(chw[i]);
+    if (sample.length) {
+      sample.sort((a, b) => a - b);
+      levelShiftDb = d.levelDb - sample[sample.length >> 1];
+      for (let i = 0; i < chw.length; i++) chw[i] += levelShiftDb; // NaN stays NaN
+    }
+  }
+  // Image-style normalization: percentile stretch to [0, 1], undone below.
+  let norm = null;
+  if (d.normalize && !isClassifier) {
+    const sample = [];
+    const stride = Math.max(1, Math.floor(chw.length / 50000));
+    for (let i = 0; i < chw.length; i += stride) if (Number.isFinite(chw[i])) sample.push(chw[i]);
+    if (sample.length) {
+      sample.sort((a, b) => a - b);
+      const at = (p) => sample[Math.min(sample.length - 1, Math.floor((p / 100) * sample.length))];
+      const lo = at(d.normalize[0]);
+      const span = (at(d.normalize[1]) - lo) || 1;
+      norm = { lo, span };
+      for (let i = 0; i < chw.length; i++) chw[i] = Math.min(1, Math.max(0, (chw[i] - lo) / span)); // NaN stays NaN
+    }
+  }
+  // NaN never reaches the session when the manifest names a sentinel:
+  // IsNaN/Where come back wrong on the WebGPU EP (a NaN-masking graph
+  // returned all-white there while passing on wasm).
+  if (d.nodata !== null) {
+    for (let i = 0; i < chw.length; i++) if (!Number.isFinite(chw[i])) chw[i] = d.nodata;
+  }
 
   const runOne = async (tileData, tw, th) => {
     if (signal?.aborted) throw new DOMException('onnx run aborted', 'AbortError');
@@ -186,6 +230,8 @@ export async function runOnnx(manifest, input, opts = {}) {
       outChannels: isClassifier ? (d.classes?.length || 1) : 1,
       tileSize: d.tile.size,
       overlap: d.tile.overlap,
+      scale: d.scale,
+      padValue: d.nodata ?? 0,
       signal,
       onProgress: (done, total) => onProgress?.('tiles', done, total),
     });
@@ -210,5 +256,23 @@ export async function runOnnx(manifest, input, opts = {}) {
     }
     return { kind: 'classmap', data: labels, width, height, ep, weightsFrom };
   }
-  return { kind: 'raster', data: raster, width, height, ep, weightsFrom };
+  const outW = width * d.scale, outH = height * d.scale;
+  if (raster.length !== outW * outH) {
+    throw new Error(`model output has ${raster.length} values, expected ${outW}×${outH} (sardine:scale ${d.scale})`);
+  }
+  if (norm) {
+    // Back to source units; the graph marks nodata negative → 0 (masked).
+    const fromDb = input.transform === 'dB';
+    for (let i = 0; i < raster.length; i++) {
+      const v = raster[i];
+      if (!(v >= 0)) { raster[i] = 0; continue; }
+      const s = v * norm.span + norm.lo;
+      raster[i] = fromDb ? Math.pow(10, s / 10) : s;
+    }
+  }
+  if (levelShiftDb !== 0) {
+    const gain = Math.pow(10, -levelShiftDb / 10);
+    for (let i = 0; i < raster.length; i++) raster[i] *= gain;
+  }
+  return { kind: 'raster', data: raster, width: outW, height: outH, scale: d.scale, levelShiftDb, ep, weightsFrom };
 }

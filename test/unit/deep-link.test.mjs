@@ -534,4 +534,26 @@ test('?model= rejects ids outside [A-Za-z0-9._-]', () => {
   assert.equal(parseShareLink('?url=x.h5').view.modelId, undefined);
 });
 
+test('?map= / ?base= parse and round-trip (W033 basemap)', () => {
+  const { view } = parseShareLink('?url=x.h5&freq=A&map=1&base=dark');
+  assert.equal(view.mapMode, true);
+  assert.equal(view.basemapStyle, 'dark');
+  assert.equal(view.selectedFrequency, 'A');
+  const link = buildShareLink({ baseUrl: BASE, dataUrl: 'https://x/a.h5', dataType: 'nisar', view });
+  const back = parseShareLink(new URL(link).search).view;
+  assert.equal(back.mapMode, true);
+  assert.equal(back.basemapStyle, 'dark');
+  // map=0 round-trips too (the recipient's persisted default is unknown).
+  const off = parseShareLink(new URL(buildShareLink({
+    baseUrl: BASE, dataUrl: 'https://x/a.h5', dataType: 'nisar', view: { mapMode: false },
+  })).search).view;
+  assert.equal(off.mapMode, false);
+  // positron is the default style and is omitted; map= follows the db=/rev=
+  // convention (only '1'/'true' is on, anything else is off, absent is unset).
+  assert.ok(!buildShareLink({ baseUrl: BASE, dataUrl: 'https://x/a.h5', dataType: 'nisar', view: { basemapStyle: 'positron' } }).includes('base='));
+  assert.equal(parseShareLink('?url=x.h5&map=maybe').view.mapMode, false);
+  assert.equal(parseShareLink('?url=x.h5').view.mapMode, undefined);
+  assert.equal(parseShareLink('?url=x.h5&base=../x').view.basemapStyle, undefined);
+});
+
 await run();

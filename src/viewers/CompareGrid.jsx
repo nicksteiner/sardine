@@ -12,7 +12,9 @@ import { COORDINATE_SYSTEM } from '@deck.gl/core';
 import { SARViewer } from './SARViewer.jsx';
 import { OpticalPeekLayer } from '../layers/OpticalPeekLayer.js';
 import { loadLocalTIFs } from '../loaders/cog-loader.js';
-import { loadNISARGCOV, listNISARDatasets } from '../loaders/nisar-loader.js';
+import {
+  loadNISARGCOV, listNISARDatasets, listNISARDatasetsFromUrl, loadNISARGCOVFromUrl,
+} from '../loaders/nisar-loader.js';
 import { autoContrastWithDbDetect, sampleViewportStats, toDb } from '../utils/stats.js';
 import { reprojectBbox } from '../utils/roi-subset.js';
 import { label as labelColor } from '../utils/colormap.js';
@@ -276,10 +278,19 @@ export const CompareGrid = forwardRef(function CompareGrid(
   }));
 
   /** Append a fully-built panel, reserving its slot immediately. */
+  // NISAR sources paint a coarse first pass and refine in the background;
+  // without a version bump the panel would keep showing the coarse tiles.
+  const wireRefine = useCallback((id, source) => {
+    if (!source || !('onRefine' in source)) return;
+    source.onRefine = () => setPanels((prev) => prev.map((p) => (
+      p.id === id && p.source === source ? { ...p, tileVersion: (p.tileVersion || 0) + 1 } : p)));
+  }, []);
+
   const addPanel = useCallback((panel) => {
     panelRefs.current.set(panel.id, null); // reserve slot (cap holds under concurrency)
+    wireRefine(panel.id, panel.source);
     setPanels((prev) => [...prev, panel]);
-  }, []);
+  }, [wireRefine]);
 
   /** Load one GeoTIFF/COG as a panel. */
   const loadCOGPanel = useCallback(
@@ -316,6 +327,30 @@ export const CompareGrid = forwardRef(function CompareGrid(
    */
   const loadUrlPanel = useCallback(
     async (url, label) => {
+      // NISAR GCOV by URL (scene collections): stream it like the main viewer
+      // does — frequency B first when present. A streamed full-scene panel is
+      // paid for in range requests, and the loader's overview byte budget runs
+      // out on the frequency-A grid before every tile refines.
+      if (/\.(h5|hdf5|he5)$/i.test(url.split(/[?#]/)[0])) {
+        const listed = await listNISARDatasetsFromUrl(url);
+        const datasets = listed.datasets || listed;
+        if (!datasets || datasets.length === 0) throw new Error('no GCOV datasets found');
+        const pick = datasets.find((d) => d.frequency === 'B') || datasets[0];
+        const source = await loadNISARGCOVFromUrl(url, {
+          frequency: pick.frequency, polarization: pick.polarization, _streamReader: listed._streamReader,
+        });
+        source.prefetchOverviewChunks?.().catch((e) =>
+          console.warn('[CompareGrid] overview prefetch failed:', e.message));
+        const h5name = label || url.split(/[?#]/)[0].split('/').pop();
+        addPanel({
+          id: nextPanelId(), name: h5name, kind: 'nisar', file: null, url, source,
+          datasets, frequency: pick.frequency, polarization: pick.polarization,
+          contrastLimits: nisarAutoContrast(pick.stats), colormap: 'grayscale',
+          useDecibels: true, stretchMode: 'linear', gamma: 1.0,
+        });
+        onStatus('success', `Compare: added ${h5name} (freq${pick.frequency}/${pick.polarization})`);
+        return;
+      }
       const raw = await loadLocalTIFs([url]);
       const name = label || url.split(/[?#]/)[0].split('/').pop() || url;
       const { useDecibels, contrastLimits } = autoContrastWithDbDetect(raw.data);
@@ -542,11 +577,14 @@ export const CompareGrid = forwardRef(function CompareGrid(
   const changePanelDataset = useCallback(
     async (id, frequency, polarization) => {
       const panel = panelsRef.current.find((p) => p.id === id);
-      if (!panel || panel.kind !== 'nisar' || !panel.file) return;
+      if (!panel || panel.kind !== 'nisar' || !(panel.file || panel.url)) return;
       try {
         onStatus('info', `Compare: ${panel.name} → freq${frequency}/${polarization}`);
-        const source = await loadNISARGCOV(panel.file, { frequency, polarization });
+        const source = panel.file
+          ? await loadNISARGCOV(panel.file, { frequency, polarization })
+          : await loadNISARGCOVFromUrl(panel.url, { frequency, polarization });
         const ds = panel.datasets?.find((d) => d.frequency === frequency && d.polarization === polarization);
+        wireRefine(id, source);
         setPanels((prev) => prev.map((p) => (p.id === id
           ? { ...p, source, frequency, polarization, contrastLimits: nisarAutoContrast(ds?.stats) }
           : p)));
@@ -554,7 +592,7 @@ export const CompareGrid = forwardRef(function CompareGrid(
         onStatus('error', `Compare: dataset switch failed for ${panel.name}`, e.message);
       }
     },
-    [onStatus]
+    [onStatus, wireRefine]
   );
 
   // Colormap change — applies to all panels when syncColormap is on.
@@ -1013,6 +1051,7 @@ const Panel = React.memo(function Panel({
       <SARViewer
         ref={refCb}
         getTile={panel.source.getTile}
+        tileVersion={panel.tileVersion || 0}
         imageData={panel.source.data ? panel.source : null}
         bounds={panel.source.bounds}
         contrastLimits={panel.contrastLimits}

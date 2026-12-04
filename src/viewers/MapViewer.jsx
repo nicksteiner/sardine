@@ -56,6 +56,9 @@ export const MapViewer = forwardRef(function MapViewer({
   tileVersion = 0,
   // deck.gl layers in lon/lat drawn above the raster (Overture overlays…).
   extraLayers = [],
+  // One-shot initial fit to a WGS84 [w, s, e, n] region instead of the whole
+  // scene (deep-link bbox=, W016). Fitted once per value; user pans stick.
+  fitBounds = null,
   // onClick([lon, lat]) for map-frame interactions (exposure queries…).
   onClick = null,
   // Context rasters drawn between the basemap and the scene, each
@@ -145,21 +148,22 @@ export const MapViewer = forwardRef(function MapViewer({
   // country-scale view. Runs once per scene extent, so user pans stick.
   const fittedBoundsRef = useRef(null);
   useLayoutEffect(() => {
-    if (!bounds) return;
-    const key = bounds.join(',');
+    const target = (Array.isArray(fitBounds) && fitBounds.length === 4) ? fitBounds : bounds;
+    if (!target) return;
+    const key = target.join(',');
     if (fittedBoundsRef.current === key) return;
     const el = containerRef.current;
     const w = el?.clientWidth || 0;
     const h = el?.clientHeight || 0;
     if (w < 64 || h < 64) return;
-    const [minX, minY, maxX, maxY] = bounds;
+    const [minX, minY, maxX, maxY] = target;
     try {
       const { longitude, latitude, zoom } = new WebMercatorViewport({ width: w, height: h })
         .fitBounds([[minX, minY], [maxX, maxY]], { padding: Math.round(Math.min(w, h) * 0.05) });
       fittedBoundsRef.current = key;
       setViewState((v) => ({ ...v, longitude, latitude, zoom: Math.max(0, Math.min(zoom, 18)) }));
     } catch { /* degenerate bounds: keep the default view */ }
-  }, [bounds]);
+  }, [bounds, fitBounds]);
 
   // Map frame: scene world ↔ screen through the image CRS (view-frame.js).
   const frame = useMemo(() => {
@@ -252,6 +256,17 @@ export const MapViewer = forwardRef(function MapViewer({
     redraw: () => setRedrawTick((t) => t + 1),
   }), [viewState, frame]);
 
+  // A new tile source (another scene, or single band → RGB composite of the
+  // same scene) must not reuse the previous source's cached tiles: deck keeps
+  // them while the layer id is unchanged, and single-band tiles drawn with
+  // per-channel RGB limits come out solid white. Bump the id per source.
+  const sourceGenRef = useRef(0);
+  const lastGetTileRef = useRef(getTile);
+  if (lastGetTileRef.current !== getTile) {
+    lastGetTileRef.current = getTile;
+    sourceGenRef.current++;
+  }
+
   // Create SAR tile layer
   const layers = useMemo(() => {
     if (!getTile) return [];
@@ -270,7 +285,7 @@ export const MapViewer = forwardRef(function MapViewer({
         opacity: o.opacity ?? 0.6,
       })),
       new SARTileLayer({
-        id: `sar-layer-v${tileVersion}`,
+        id: `sar-layer-s${sourceGenRef.current}-v${tileVersion}`,
         getTile,
         ...(fetcher ? { getTileData: fetcher.getTileData, minZoom: 0 } : {}),
         bounds,

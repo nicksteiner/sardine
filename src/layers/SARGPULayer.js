@@ -629,9 +629,13 @@ export class SARGPULayer extends Layer {
     }
 
     // ── Speckle filter (WebGL2 FBO pass — no CPU readback) ─────────────
-    const { speckleFilterType, speckleKernelSize = 7, speckleENL = 4, speckleDamping = 1.0 } = props;
+    const { speckleFilterType, speckleKernelSize = 3, speckleENL = 4, speckleDamping = 1.0 } = props;
     const filterActive = speckleFilterType && speckleFilterType !== 'none';
+    // Tile plus a margin of neighbouring pixels (tile-halo.js): the filter
+    // input when present, so kernels are not cut off at the tile edge.
+    const { filterHalo } = props;
     const filterChanged = speckleFilterType !== oldProps.speckleFilterType ||
+      filterHalo !== oldProps.filterHalo ||
       speckleKernelSize !== oldProps.speckleKernelSize ||
       (speckleENL || 4) !== (oldProps.speckleENL || 4) ||
       (speckleDamping || 1) !== (oldProps.speckleDamping || 1);
@@ -660,15 +664,30 @@ export class SARGPULayer extends Layer {
         damping: speckleDamping || 1.0,
       };
 
+      const haloFits = filterHalo &&
+        filterHalo.width === width + 2 * filterHalo.pad[0] &&
+        filterHalo.height === height + 2 * filterHalo.pad[1];
+      const runFilter = (rawTexture, padded) => {
+        if (haloFits && padded) {
+          const tmp = this._createR32FTexture(padded, filterHalo.width, filterHalo.height);
+          if (tmp) {
+            const out = applyWebGLFilter(gl, tmp, width, height, { ...filterOpts, pad: filterHalo.pad, step: filterHalo.step });
+            this._deleteTexture(tmp);
+            return out;
+          }
+        }
+        return applyWebGLFilter(gl, rawTexture, width, height, filterOpts);
+      };
+
       if (isRGB && this.state.texture && this.state.textureG && this.state.textureB) {
-        const fR = applyWebGLFilter(gl, this.state.texture, width, height, filterOpts);
-        const fG = applyWebGLFilter(gl, this.state.textureG, width, height, filterOpts);
-        const fB = applyWebGLFilter(gl, this.state.textureB, width, height, filterOpts);
+        const fR = runFilter(this.state.texture, filterHalo?.bands?.R);
+        const fG = runFilter(this.state.textureG, filterHalo?.bands?.G);
+        const fB = runFilter(this.state.textureB, filterHalo?.bands?.B);
         if (fR) this.setState({ filteredTexture: fR });
         if (fG) this.setState({ filteredTextureG: fG });
         if (fB) this.setState({ filteredTextureB: fB });
       } else if (!isRGB && this.state.texture) {
-        const fTex = applyWebGLFilter(gl, this.state.texture, width, height, filterOpts);
+        const fTex = runFilter(this.state.texture, filterHalo?.bands?.data);
         if (fTex) this.setState({ filteredTexture: fTex });
       }
     }
@@ -1142,7 +1161,9 @@ SARGPULayer.defaultProps = {
   colorblindMode: { type: 'string', value: 'off', compare: true },
   // Speckle filter (WebGL2 FBO pass — WebGPU compute retained for export pipeline)
   speckleFilterType: { type: 'string', value: 'none', compare: true },
-  speckleKernelSize: { type: 'number', value: 7, min: 3, max: 15, compare: true },
+  // {pad: [x,y], step: [x,y], width, height, bands: {data}|{R,G,B}} from SARTileLayer; compared by identity.
+  filterHalo: { type: 'object', value: null, compare: false },
+  speckleKernelSize: { type: 'number', value: 3, min: 3, max: 15, compare: true },
   speckleENL: { type: 'number', value: 4, min: 1, compare: true },
   speckleDamping: { type: 'number', value: 1.0, min: 0, compare: true },
   // pixelMode: when true, amplitude textures use NEAREST filter (no bilinear blur).

@@ -53,7 +53,14 @@ export async function runModel(manifest, input, opts = {}) {
     throw new Error(`model "${manifest['mlm:name']}" needs ${d.bands.length} band(s) [${d.bands.join(', ')}], got ${input.bands.length}`);
   }
 
-  const transformed = { ...input, bands: applyTransform(input.bands, d.transform) };
+  // 'display' follows the viewer: dB unless the caller says it shows raw values.
+  const transform = d.transform === 'display' ? (opts.displayDb === false ? 'none' : 'dB') : d.transform;
+  let tBands = applyTransform(input.bands, transform);
+  // Raw 'display' values keep the loaders' nodata rule (0 / non-finite).
+  if (d.transform === 'display' && transform === 'none') {
+    tBands = tBands.map((b) => Float32Array.from(b, (v) => (v > 0 ? v : NaN)));
+  }
+  const transformed = { ...input, bands: tBands, transform };
   const backend = manifest['sardine:backend'];
   const t0 = performance.now();
   let result;
@@ -132,6 +139,22 @@ export function buildHeadManifest({ name, model, bands, transform = 'dB', classe
     provenance: { labels: 'scatter-regions', seed: model.seed, ...provenance },
   };
 }
+
+const SAR_SR_X2_HREF = 'models/sar-sr-x2-l.onnx?v=82f50326';
+const SAR_SR_X2_PROVENANCE = {
+  method: 'Self-supervised on multilook pairs: target = GCOV power box-filtered by b (b ∈ {1,2}), input = target box-filtered 2×2 (the ROI extractor\'s own filter); L1 in dB. Held-out rivers (Copper, Kobuk, Kuparuk) share no site with training.',
+  trained_on: 'NISAR L2 GCOV HH + HV, 10 m, Alaska rivers, breakup 2026 (500 chips)',
+  // RMSE in dB against the finer image, held-out rivers. Most of what a 2×
+  // multilook removes is speckle, which no model can predict — hence the
+  // small margin over bicubic.
+  metrics: {
+    rmse_db_20m_to_10m: { model: 1.803, bicubic: 1.877, nearest: 1.897 },
+    rmse_db_40m_to_20m: { model: 1.258, bicubic: 1.362, nearest: 1.426 },
+  },
+  checkpoint: 'nisar_breakup_2026/sar_sr/model.pt (8000 steps, seed 1337); sha256 of the .onnx starts 82f50326',
+  preprocessing: 'dB standardization, nodata-sentinel mask and dB→power conversion baked into the ONNX graph (see tools/train_sar_sr.py)',
+  caveat: 'Predicts the most likely finer image given the coarse one — it sharpens structure a multilook blurred; it cannot add detail the radar did not record, and it returns a speckle-reduced estimate, not a single-look image. Output is not radiometrically calibrated for measurement. L-band GCOV only; a 10 m input is extrapolated to a nominal 5 m grid beyond what training could verify.',
+};
 
 /** Built-in demo plugins — one per backend tier. */
 export function builtinManifests() {
@@ -250,6 +273,81 @@ export function builtinManifests() {
         // graph two dB bands; it builds its own third channel.
         preprocessing: 'mean/std + validity mask baked into the ONNX graph (see tools/export_unet_onnx.py)',
         caveat: 'L-band HH/HV, native 10 m grid, no multilook (texture cue). Does not transfer to C-band or X-band (Capella/ICEYE) imagery.',
+      },
+    },
+    {
+      'sardine:model': SARDINE_MODEL_SCHEMA_VERSION,
+      id: 'sar-sr-x2-l',
+      'mlm:name': 'Super-resolution ×2 (L-band, SAR-native)',
+      'mlm:architecture': 'EDSR-style: 8 residual blocks × 48 ch → PixelShuffle(2), 335k params',
+      'mlm:framework': 'onnx',
+      'mlm:tasks': ['enhancement'],
+      'mlm:input': [{
+        // One band at a time, any polarization (trained on HH and HV alike).
+        name: 'bands', bands: ['ACTIVE'],
+        input: { shape: [1, 1, -1, -1], dim_order: ['batch', 'channel', 'height', 'width'], data_type: 'float32' },
+        pre_processing_function: { format: 'sardine-transform', expression: 'dB' },
+      }],
+      'mlm:output': [{
+        // Linear power on a grid 2× finer per axis; 0 where the input was nodata.
+        name: 'power', tasks: ['enhancement'],
+        result: { shape: [1, 1, -1, -1], data_type: 'float32' },
+      }],
+      // 1.3 MB, shipped with the app (not gitignored like the 31 MB U-Net).
+      // ?v= is the weight's sha256 prefix: the IndexedDB weight cache keys on
+      // the href, so a retrain MUST change it or browsers keep the old net.
+      'mlm:artifacts': [{ href: SAR_SR_X2_HREF, type: 'application/octet-stream' }],
+      license: 'CC-BY-4.0',
+      software: 'SARdine (tools/train_sar_sr.py)',
+      'sardine:backend': 'onnx',
+      'sardine:strategy': 'tiled',
+      // Tile size/overlap are INPUT pixels.
+      'sardine:tile': { size: 128, overlap: 16 },
+      // dB sentinel the graph masks (anything below −1000). The backend
+      // substitutes it for NaN and pads tiles with it — a zero pad would be
+      // 0 dB (bright), and NaN tests are wrong on the WebGPU provider.
+      'sardine:nodata': -9999,
+      // Training mean. The backend shifts the ROI median here and back, so
+      // uncalibrated or oddly scaled data is not clipped by the graph.
+      'sardine:levelDb': -15,
+      'sardine:scale': 2,
+      'sardine:interaction': 'roi',
+      provenance: SAR_SR_X2_PROVENANCE,
+    },
+    {
+      'sardine:model': SARDINE_MODEL_SCHEMA_VERSION,
+      id: 'real-esrgan-x4',
+      'mlm:name': 'Enhance ×4 (Real-ESRGAN, optical)',
+      'mlm:architecture': 'SRVGGNetCompact 64 feat × 32 conv, ×4 (realesr-general-x4v3), 1.21M params',
+      'mlm:framework': 'onnx',
+      'mlm:tasks': ['enhancement'],
+      'mlm:input': [{
+        name: 'bands', bands: ['ACTIVE'],
+        input: { shape: [1, 1, -1, -1], dim_order: ['batch', 'channel', 'height', 'width'], data_type: 'float32' },
+        pre_processing_function: { format: 'sardine-transform', expression: 'display' },
+      }],
+      'mlm:output': [{
+        name: 'enhanced', tasks: ['enhancement'],
+        result: { shape: [1, 1, -1, -1], data_type: 'float32' },
+      }],
+      // sha256 3ad41483…; ?v= busts the IndexedDB weight cache on re-export.
+      'mlm:artifacts': [{ href: 'models/real-esrgan-x4.onnx?v=3ad41483', type: 'application/octet-stream' }],
+      license: 'BSD-3-Clause',
+      software: 'Real-ESRGAN (Wang et al. 2021), exported by tools/export_realesrgan_onnx.py',
+      'sardine:backend': 'onnx',
+      'sardine:strategy': 'tiled',
+      'sardine:tile': { size: 128, overlap: 16 },
+      'sardine:scale': 4,
+      'sardine:nodata': -9999,
+      // Treated as an image: ROI stretched 1–99% to [0, 1] in the domain the
+      // viewer shows (dB or raw), enhanced, mapped back to source units.
+      'sardine:normalize': { percentiles: [1, 99] },
+      'sardine:interaction': 'roi',
+      provenance: {
+        method: 'Pretrained general-purpose image super-resolution network, wrapped for one band: the ROI is stretched 1–99% to grey [0, 1] (in dB when the viewer shows dB), run as RGB, averaged back and un-stretched.',
+        trained_on: 'Optical photographs with synthetic degradations (DIV2K / Flickr2K / OST). No SAR.',
+        source: 'https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-x4v3.pth (sha256 8dc7edb9…)',
+        caveat: 'A picture, not a measurement. Suits optical imagery; on SAR it removes speckle as if it were camera noise and invents photo-like texture and edges. Values outside the ROI 1–99% range are clipped. One band at a time (grey), not RGB.',
       },
     },
   ];

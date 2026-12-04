@@ -1,0 +1,120 @@
+<!doctype html><html><body><pre id="o">running…</pre>
+<script type="module">
+const o = document.getElementById('o');
+const say = (s) => { o.textContent += '\n' + s; console.log('[chk] ' + s); };
+try {
+  const { builtinManifests, runModel } = await import('/src/ml/registry.js');
+  const base = builtinManifests().find(m => m.id === 'sar-sr-x2-l');
+  // The manifest href is relative to the app page; this page lives elsewhere.
+  const mf = { ...base, 'mlm:artifacts': [{ ...base['mlm:artifacts'][0], href: '/' + base['mlm:artifacts'][0].href }] };
+  say('manifest: ' + mf['mlm:name']);
+
+  // Real native-resolution HH tiles (dB). Multilook 2×2 in power — what the
+  // ROI extractor does — then ask the model for the native grid back.
+  const tiles = await (await fetch('/demo/river-ice-tiles.json')).json();
+  const out = {};
+  for (const [lab, t] of Object.entries(tiles)) {
+    const H = t.hh.length & ~1, W = t.hh[0].length & ~1, h = H / 2, w = W / 2;
+    const hr = new Float32Array(W * H);
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) hr[y * W + x] = Math.pow(10, t.hh[y][x] / 10);
+    const lr = new Float32Array(w * h);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      lr[y * w + x] = (hr[2*y*W + 2*x] + hr[2*y*W + 2*x + 1] + hr[(2*y+1)*W + 2*x] + hr[(2*y+1)*W + 2*x + 1]) / 4;
+    }
+    const t0 = performance.now();
+    const res = await runModel(mf, { bands: [lr], width: w, height: h });
+    const ms = performance.now() - t0;
+    if (res.width !== W || res.height !== H) throw new Error(`output ${res.width}x${res.height}, want ${W}x${H}`);
+    // RMSE in dB against the native tile: model vs nearest-neighbour upsample.
+    let seM = 0, seN = 0, n = 0, bad = 0;
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      const truth = hr[y * W + x], m = res.data[y * W + x], nn = lr[(y >> 1) * w + (x >> 1)];
+      if (!(truth > 0) || !Number.isFinite(truth)) continue;
+      if (!(m > 0) || !Number.isFinite(m)) { bad++; continue; }
+      const td = 10 * Math.log10(truth);
+      seM += (10 * Math.log10(m) - td) ** 2; seN += (10 * Math.log10(nn) - td) ** 2; n++;
+    }
+    const rm = Math.sqrt(seM / n), rn = Math.sqrt(seN / n);
+    say(`${lab} (${t.river}) ${w}x${h} -> ${res.width}x${res.height} ep=${res.ep} ${ms.toFixed(0)}ms ` +
+        `rmse_dB model=${rm.toFixed(3)} nearest=${rn.toFixed(3)} bad=${bad}`);
+    out[lab] = { ep: res.ep, ms, rmseModel: rm, rmseNearest: rn, bad };
+  }
+  // Small ROI with a nodata corner: one zero-padded tile, the case that came
+  // back solid white on the WebGPU provider when the graph masked with
+  // IsNaN/Where. Output must track the input's level and zero the nodata.
+  {
+    const w = 33, h = 38, lr = new Float32Array(w * h);
+    for (let i = 0; i < w * h; i++) lr[i] = 0.05 + 0.1 * Math.random();   // ≈ −13…−8 dB
+    for (let y = 0; y < 6; y++) for (let x = 0; x < 6; x++) lr[y * w + x] = 0; // nodata
+    const res = await runModel(mf, { bands: [lr], width: w, height: h });
+    let sum = 0, n = 0, bad = 0, leak = 0;
+    for (let y = 0; y < res.height; y++) for (let x = 0; x < res.width; x++) {
+      const v = res.data[y * res.width + x];
+      if (y < 12 && x < 12) { if (v !== 0) leak++; continue; }
+      if (!(v > 0) || !Number.isFinite(v)) { bad++; continue; }
+      sum += 10 * Math.log10(v); n++;
+    }
+    const meanDb = sum / n;
+    say(`small+nodata ${w}x${h} -> ${res.width}x${res.height} ep=${res.ep} mean=${meanDb.toFixed(2)} dB bad=${bad} nodata_leak=${leak}`);
+    out.small = { ep: res.ep, bad, leak, meanDb, rmseModel: 0, rmseNearest: 1,
+      ok: res.width === 66 && res.height === 76 && leak === 0 && meanDb > -12.5 && meanDb < -8.5 };
+  }
+  // Off-scale levels (DN-valued rasters, ≈ +45 dB): outside the graphs' dB
+  // windows. Without level matching the output clipped and drew black.
+  for (const id of ['sar-sr-x2-l', 'real-esrgan-x4']) {
+    const b = builtinManifests().find(m => m.id === id);
+    const m = { ...b, 'mlm:artifacts': [{ href: '/' + b['mlm:artifacts'][0].href }] };
+    const w = 60, h = 50, lr = new Float32Array(w * h);
+    for (let i = 0; i < w * h; i++) lr[i] = (0.05 + 0.1 * Math.random()) * 3e5;
+    const res = await runModel(m, { bands: [lr], width: w, height: h });
+    let sum = 0, bad = 0;
+    for (const v of res.data) { if (!(v > 0) || !Number.isFinite(v)) bad++; else sum += 10 * Math.log10(v); }
+    const meanDb = sum / (res.data.length - bad), want = 10 * Math.log10(0.1 * 3e5);
+    say(`off-scale ${id} ep=${res.ep} mean=${meanDb.toFixed(2)} dB (input ≈ ${want.toFixed(2)}) bad=${bad}`);
+    out['dn-' + id] = { bad, rmseModel: 0, rmseNearest: 1, ok: Math.abs(meanDb - want) < 1.5 };
+  }
+  // Optical-style DN raster, viewer not in dB: stretched to [0,1], enhanced,
+  // mapped back to DN. Output must sit in the input's own range.
+  {
+    const b = builtinManifests().find(m => m.id === 'real-esrgan-x4');
+    const m = { ...b, 'mlm:artifacts': [{ href: '/' + b['mlm:artifacts'][0].href }] };
+    const w = 80, h = 70, lr = new Float32Array(w * h);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) lr[y * w + x] = 300 + 2500 * (x / w) + 200 * Math.random();
+    const res = await runModel(m, { bands: [lr], width: w, height: h }, { displayDb: false });
+    let mn = Infinity, mx = -Infinity, sum = 0, bad = 0;
+    for (const v of res.data) { if (!Number.isFinite(v) || v <= 0) { bad++; continue; } mn = Math.min(mn, v); mx = Math.max(mx, v); sum += v; }
+    const mean = sum / (res.data.length - bad);
+    say(`optical DN ${w}x${h} -> ${res.width}x${res.height} ep=${res.ep} min=${mn.toFixed(0)} mean=${mean.toFixed(0)} max=${mx.toFixed(0)} bad=${bad}`);
+    out.opticalDn = { bad, rmseModel: 0, rmseNearest: 1, ok: mn > 250 && mx < 3100 && mean > 1300 && mean < 1900 };
+  }
+  // The optical net (×4): no accuracy claim, only that it runs at the right
+  // size, stays inside its dB window, and zeroes nodata.
+  {
+    const b4 = builtinManifests().find(m => m.id === 'real-esrgan-x4');
+    const m4 = { ...b4, 'mlm:artifacts': [{ href: '/' + b4['mlm:artifacts'][0].href }] };
+    const w = 150, h = 140, lr = new Float32Array(w * h);
+    for (let i = 0; i < w * h; i++) lr[i] = 0.05 + 0.1 * Math.random();
+    for (let y = 0; y < 6; y++) for (let x = 0; x < 6; x++) lr[y * w + x] = 0;
+    const t0 = performance.now();
+    const res = await runModel(m4, { bands: [lr], width: w, height: h });
+    let sum = 0, n = 0, bad = 0, leak = 0;
+    for (let y = 0; y < res.height; y++) for (let x = 0; x < res.width; x++) {
+      const v = res.data[y * res.width + x];
+      if (y < 24 && x < 24) { if (v !== 0) leak++; continue; }
+      if (!(v > 0) || !Number.isFinite(v)) { bad++; continue; }
+      sum += 10 * Math.log10(v); n++;
+    }
+    const meanDb = sum / n;
+    say(`real-esrgan-x4 ${w}x${h} -> ${res.width}x${res.height} ep=${res.ep} ${(performance.now() - t0).toFixed(0)}ms mean=${meanDb.toFixed(2)} dB bad=${bad} nodata_leak=${leak}`);
+    out.optical = { ep: res.ep, bad, leak, meanDb, rmseModel: 0, rmseNearest: 1,
+      ok: res.width === 600 && res.height === 560 && leak === 0 && meanDb > -13 && meanDb < -8 };
+  }
+  // Pipeline assertion, not a generalization claim (these tiles are from
+  // training rivers): right size, finite, and no worse than doing nothing.
+  const pass = Object.values(out).every(r => r.bad === 0 && r.rmseModel < r.rmseNearest && r.ok !== false);
+  say(pass ? 'PASS' : 'FAIL (thresholds)');
+  window.__done = { ok: pass, out };
+} catch (e) {
+  say('FAIL ' + e.message); window.__done = { ok:false, err:e.message, stack:String(e.stack).slice(0,600) };
+}
+</script></body></html>

@@ -28,7 +28,9 @@
     "bridge": "node server/agent-bridge.cjs",
     "launch:dev": "npm run build && node server/launch.cjs",
     "lint:tokens": "node test/lint-tokens.mjs",
-    "test:model": "node test/river-ice-unet.test.mjs",
+    "test:webgpu": "node test/webgpu-compute.test.mjs",
+    "test:model": "node test/river-ice-unet.test.mjs && node test/sar-sr.test.mjs && node test/sar-sr.test.mjs --webgpu",
+    "catalog": "node server/make-catalog.mjs",
     "export:model": "onnx-python -I tools/export_unet_onnx.py"
   },
   "keywords": [

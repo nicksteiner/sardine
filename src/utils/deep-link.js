@@ -78,6 +78,12 @@ const KEYS = {
   // Viewport (optional — center as lon,lat, plus zoom)
   c: 'c',
   z: 'z',
+  // Basemap (W033): map=0/1 draws the scene on the Web Mercator basemap or on
+  // its native grid; base= picks the OpenFreeMap style (positron|bright|liberty|dark).
+  // The app persists the viewer's own basemap choice, so a link that wants a
+  // particular setting must say so — map= is always emitted when known.
+  map: 'map',
+  base: 'base',
   // Model to run on the region (registry id, e.g. 'river-ice-unet-l').
   // Needs a region (bbox/wkt): the model runs on the ROI once the scene loads.
   model: 'model',
@@ -253,6 +259,12 @@ export function parseShareLink(search = (typeof window !== 'undefined' ? window.
     if (parts.length === 2 && parts.every(Number.isFinite)) view.viewCenter = parts;
   }
   const z = num(p.get(KEYS.z));    if (z != null) view.viewZoom = z;
+  const mapMode = bool(p.get(KEYS.map)); if (mapMode != null) view.mapMode = mapMode;
+  const base = (p.get(KEYS.base) || '').trim();
+  if (base) {
+    if (/^[a-z0-9_-]{1,32}$/i.test(base)) view.basemapStyle = base.toLowerCase();
+    else console.warn(`[deep-link] Ignoring malformed base= param: ${base}`);
+  }
 
   // Model (edge-materialized product link: input + region + model). The id
   // is validated against the registry by the app, not here.
@@ -315,7 +327,11 @@ export function parseShareLink(search = (typeof window !== 'undefined' ? window.
   // URL — the render/view params above ARE the payload.
   const localFile = p.get(KEYS.file) || null;
 
-  return { dataUrl, dataUrls, dataType, view, compare, localFile };
+  // Scene collection (?catalog=<url>): opens the catalog panel on a tagged
+  // group of scenes. Independent of the data params — a link may carry both.
+  const catalogUrl = (p.get('catalog') || '').trim() || null;
+
+  return { dataUrl, dataUrls, dataType, view, compare, localFile, catalogUrl };
 }
 
 /**
@@ -381,6 +397,9 @@ export function buildShareLink({ baseUrl, dataUrl, dataUrls, dataType, localFile
     p.set(KEYS.c, `${lon.toFixed(5)},${lat.toFixed(5)}`);
   }
   if (Number.isFinite(view.viewZoom)) p.set(KEYS.z, String(Math.round(view.viewZoom * 100) / 100));
+  // Basemap: the recipient's persisted choice is unknown, so emit both states.
+  if (typeof view.mapMode === 'boolean') p.set(KEYS.map, view.mapMode ? '1' : '0');
+  if (view.basemapStyle && view.basemapStyle !== 'positron') p.set(KEYS.base, view.basemapStyle);
 
   // Spatial subset (W016): emit the active ROI as a WGS84 bbox. Callers with
   // projected scenes reproject to 4326 before passing roiBbox (see main.jsx).

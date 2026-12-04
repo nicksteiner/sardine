@@ -1295,12 +1295,127 @@ function resampleToTileSize(srcData, srcWidth, srcHeight, tileSize, fillValue, m
  * This is used for large files that would crash h5wasm
  * @private
  */
+/**
+ * The other frequency of a GCOV file, if it holds every listed term.
+ * Whether it is actually coarser is checked once it is opened.
+ */
+function coarseFrequencyFor(h5Datasets, frequencies, activeFreq, terms) {
+  const other = frequencies.find(f => f !== activeFreq);
+  if (!other) return null;
+  const has = (term) => h5Datasets.some(d => d.path && d.path.endsWith(`/frequency${other}/${term}`));
+  return terms.every(has) ? other : null;
+}
+
+/**
+ * Draw overview tiles from the coarser frequency of the same granule.
+ *
+ * NISAR GCOV carries a second frequency on a coarser grid over the same
+ * footprint (e.g. A at 10 m, B at 80 m). HDF5 chunks are deflated whole, so an
+ * overview drawn from the fine grid costs every chunk under the tile: the full
+ * extent of a 31824×31680 RGB scene was 11.7k chunk reads (3.4 GB), against
+ * 192 reads from the coarse grid. Tiles at least COARSE_MIN_DECIMATION times
+ * coarser than the coarse grid are served from it; everything else (zoomed-in
+ * tiles, pixel values, export) stays on `fine`. The coarse frequency is a
+ * different sub-band, so its radiometry differs slightly (≈0.1 dB in the mean
+ * on the scene measured).
+ *
+ * Mutates `fine` in place — its accessors (onRefine) must survive.
+ *
+ * @param {Object} fine - loader result
+ * @param {string[]} tileFns - names of its tile functions to wrap
+ * @param {() => Promise<Object>} loadCoarse - opens the coarse loader (lazily, once)
+ */
+// The coarse grid draws a tile only while it is decimated at least this much
+// to do so. At 1 it was used right up to its own resolution, so the zoom
+// level just before the switch showed the coarse sub-band at 1:1. At 2 the
+// fine frequency takes over one zoom level sooner, at up to 4× the chunk
+// reads for tiles of that one level. Each further doubling moves the switch
+// one more level out and costs 4× again.
+export const COARSE_MIN_DECIMATION = 2;
+
+/** Exported for tests. */
+export function attachCoarseOverview(fine, tileFns, loadCoarse) {
+  const TILE = 256;
+  let coarse = null;            // loader, or false once ruled out
+  let pending = null;
+  const getCoarse = () => {
+    if (coarse !== null) return Promise.resolve(coarse);
+    if (!pending) {
+      pending = loadCoarse().then((ov) => {
+        // Usable only if coarser, same CRS, and the same footprint
+        // (pixel-edge extents agree to within one coarse pixel).
+        const edges = (l) => {
+          // worldBounds are pixel centres; not every loader reports pixelSpacing.
+          const [x0, y0, x1, y1] = l.worldBounds;
+          const sx = (x1 - x0) / Math.max(1, l.width - 1) / 2, sy = (y1 - y0) / Math.max(1, l.height - 1) / 2;
+          return [x0 - sx, y0 - sy, x1 + sx, y1 + sy];
+        };
+        const a = edges(fine), b = edges(ov);
+        const tol = (ov.worldBounds[2] - ov.worldBounds[0]) / Math.max(1, ov.width - 1);
+        const ok = ov.crs === fine.crs && ov.width * 2 <= fine.width
+          && a.every((v, i) => Math.abs(v - b[i]) <= tol);
+        if (!ok) return false;
+        // Repaints from the coarse loader's own refinement reach the app.
+        if ('onRefine' in ov) ov.onRefine = (...args) => fine.onRefine?.(...args);
+        debugLog(`[NISAR Loader] Overview tiles from the ${ov.width}×${ov.height} grid`);
+        return ov;
+      }).catch((e) => {
+        console.warn('[NISAR Loader] Coarse-frequency overview unavailable:', e.message);
+        return false;
+      }).then((ov) => { coarse = ov; return ov; });
+    }
+    return pending;
+  };
+
+  for (const name of tileFns) {
+    const fineTile = fine[name];
+    fine[name] = async (req = {}) => {
+      const ov = coarse === false ? false : await getCoarse();
+      if (!ov) return fineTile(req);
+      // Source pixels per tile pixel on the fine grid (same maths as the loaders).
+      const { bbox, z = 0 } = req;
+      const [aX0, aY0, aX1, aY1] = fine.bounds;
+      const hasBbox = bbox && bbox.left !== undefined;
+      const fracW = hasBbox ? Math.abs(bbox.right - bbox.left) / ((aX1 - aX0) || 1) : 1 / Math.pow(2, z);
+      const fracH = hasBbox ? Math.abs(bbox.bottom - bbox.top) / ((aY1 - aY0) || 1) : 1 / Math.pow(2, z);
+      const step = Math.min(fracW * fine.width, fracH * fine.height) / TILE;
+      if (step < COARSE_MIN_DECIMATION * fine.width / ov.width) return fineTile(req);
+      let ovReq = req;
+      if (hasBbox) {
+        // bbox is in the fine loader's bounds; map it by fraction.
+        const [bX0, bY0, bX1, bY1] = ov.bounds;
+        const fx = (v) => bX0 + ((v - aX0) / ((aX1 - aX0) || 1)) * (bX1 - bX0);
+        const fy = (v) => bY0 + ((v - aY0) / ((aY1 - aY0) || 1)) * (bY1 - bY0);
+        ovReq = { ...req, bbox: { left: fx(bbox.left), right: fx(bbox.right), top: fy(bbox.top), bottom: fy(bbox.bottom) } };
+      }
+      return (await ov[name](ovReq)) || fineTile(req);
+    };
+  }
+
+  // The warm-up belongs to whichever grid draws the overview.
+  const finePrefetch = fine.prefetchOverviewChunks;
+  if (finePrefetch) {
+    fine.prefetchOverviewChunks = async (...args) => {
+      const ov = await getCoarse();
+      return ov?.prefetchOverviewChunks ? ov.prefetchOverviewChunks(...args) : finePrefetch(...args);
+    };
+  }
+
+  /** Resolves to { frequency, width, height, spacing } of the overview grid, or null. */
+  fine.overviewInfo = () => getCoarse().then(ov => ov
+    ? { frequency: ov.frequency, width: ov.width, height: ov.height,
+        spacing: (ov.worldBounds[2] - ov.worldBounds[0]) / Math.max(1, ov.width - 1) }
+    : null);
+}
+
 async function loadNISARGCOVStreaming(file, options = {}) {
   const {
     frequency = 'A',
     polarization = 'HHHH',
     onProgress,
     signal,
+    // false for the inner overview loader (it must not look for its own).
+    overview: allowOverview = true,
   } = options;
 
   const progress = createLoadProgress(onProgress);
@@ -2488,7 +2603,16 @@ async function loadNISARGCOVStreaming(file, options = {}) {
   // "drop a 1 GB GCOV" flow. Bounded to OVERVIEW_MAX_CHUNKS so it stays a
   // warm-up, never a full read.
   const OVERVIEW_MAX = 8; // 8×8 = 64 chunks max
-  try {
+  // Overview tiles come from the coarser frequency when it has this term
+  // (attachCoarseOverview) — then this grid needs no warm-up of its own.
+  const coarseFreq = allowOverview
+    ? coarseFrequencyFor(h5Datasets, frequencies, activeFreq, [polarization]) : null;
+  if (coarseFreq) {
+    attachCoarseOverview(result, ['getTile'], () => loadNISARGCOVStreaming(file, {
+      frequency: coarseFreq, polarization, overview: false,
+    }));
+  }
+  if (!coarseFreq) try {
     progress.attach(streamReader);
     const totalCR = Math.ceil(height / chunkH);
     const totalCC = Math.ceil(width / chunkW);
@@ -3189,6 +3313,8 @@ export async function loadNISARRGBComposite(fileOrUrl, options = {}) {
     _streamReader: existingReader = null,
     _chunkCaches: externalCaches = null,
     fetchHeaders,
+    // false for the inner overview loader (it must not look for its own).
+    overview: allowOverview = true,
   } = options;
 
   debugLog(`[NISAR Loader] Loading RGB composite: ${compositeId}`);
@@ -3224,9 +3350,13 @@ export async function loadNISARRGBComposite(fileOrUrl, options = {}) {
     throw new Error('No 2D datasets found in HDF5 file');
   }
 
-  // Group by shape to find matching polarization bands
-  const targetShape = datasets2D[0].shape;
-  const matchingDatasets = datasets2D.filter(
+  // Group by shape to find matching polarization bands — within the active
+  // frequency. Taking the largest shape in the whole file always picked
+  // frequency A's rasters, so asking for B returned A's data on B's grid.
+  const freqPool = datasets2D.filter(d => d.path && d.path.includes(`/frequency${activeFreq}/`));
+  const shapePool = freqPool.length > 0 ? freqPool : datasets2D;
+  const targetShape = shapePool[0].shape;
+  const matchingDatasets = shapePool.filter(
     d => d.shape[0] === targetShape[0] && d.shape[1] === targetShape[1]
   );
 
@@ -3624,7 +3754,7 @@ export async function loadNISARRGBComposite(fileOrUrl, options = {}) {
    * Performance: pre-fetches all needed chunks for all bands concurrently,
    * then samples pixels synchronously from the pre-fetched data.
    */
-  async function getRGBTile({ x, y, z, bbox, multiLook = false, noCache = false }) {
+  async function getRGBTile({ x, y, z, bbox, multiLook = false, noCache = false, maxChunks = 0 }) {
     const ml = multiLook ? 'ml' : 'nn';
     const tileKey = `rgb_${x},${y},${z},${ml}`;
 
@@ -3707,6 +3837,19 @@ export async function loadNISARRGBComposite(fileOrUrl, options = {}) {
       for (const key of neededChunks) {
         const [cr, cc] = key.split(',').map(Number);
         chunkCoords.push([cr, cc]);
+      }
+
+      // Statistics callers pass maxChunks: a histogram needs a spread of
+      // samples, not every pixel. Without the cap a tile wider than
+      // 256 chunks-worth of pixels touches every chunk under it, so a 3×3
+      // stats grid over a full 31824×31680 scene inflated the whole file
+      // (3906 chunks × bands + mask) per recompute. Thin the chunk grid on a
+      // regular stride; pixels in skipped chunks come back 0 (nodata).
+      if (maxChunks > 0 && chunkCoords.length > maxChunks) {
+        const stride = Math.ceil(Math.sqrt(chunkCoords.length / maxChunks));
+        const kept = chunkCoords.filter(([cr, cc]) => cr % stride === 0 && cc % stride === 0);
+        chunkCoords.length = 0;
+        chunkCoords.push(...kept);
       }
 
       // Build lookup: prefetched[pol][`row,col`] = chunk
@@ -3824,6 +3967,10 @@ export async function loadNISARRGBComposite(fileOrUrl, options = {}) {
       // center samples only, so a missing chunk here is "not fetched", not
       // "nodata", and must not count against validity.
       const present = new Int32Array(nPols);
+      const activeComplexPols = requiredComplexPols.filter(c => complexPolMap[c]);
+      const cRe = new Float64Array(activeComplexPols.length);
+      const cIm = new Float64Array(activeComplexPols.length);
+      const cCount = new Int32Array(activeComplexPols.length);
 
       for (let ty = 0; ty < tileSize; ty++) {
         for (let tx = 0; tx < tileSize; tx++) {
@@ -3833,6 +3980,9 @@ export async function loadNISARRGBComposite(fileOrUrl, options = {}) {
             counts[pi] = 0;
             present[pi] = 0;
           }
+          cRe.fill(0);
+          cIm.fill(0);
+          cCount.fill(0);
 
           for (let sy = 0; sy < nSub; sy++) {
             const srcY = top + Math.floor(ty * stepY + (sy + 0.5) * stepY / nSub);
@@ -3855,6 +4005,16 @@ export async function loadNISARRGBComposite(fileOrUrl, options = {}) {
                   counts[pi]++;
                 }
               }
+              for (let ci = 0; ci < activeComplexPols.length; ci++) {
+                const chunk = prefetched[activeComplexPols[ci]][chunkKey];
+                if (!chunk) continue;
+                const { re, im } = sampleComplexPixel(chunk, srcY, srcX, cr, cc);
+                if (re !== 0 || im !== 0) {
+                  cRe[ci] += re;
+                  cIm[ci] += im;
+                  cCount[ci]++;
+                }
+              }
             }
           }
 
@@ -3866,21 +4026,15 @@ export async function loadNISARRGBComposite(fileOrUrl, options = {}) {
               (counts[pi] > 0 && counts[pi] * 2 >= present[pi]) ? sums[pi] / counts[pi] : 0;
           }
 
-          // Complex bands: nearest-neighbor (center sample only, no averaging)
+          // Complex bands: mean of re and im over the same sub-samples as the
+          // power bands. A decomposition mixes the two, and a single-sample
+          // cross term against multilooked powers is not a valid covariance.
           if (hasComplexData) {
-            const centerY = top + Math.floor((ty + 0.5) * stepY);
-            const centerX = left + Math.floor((tx + 0.5) * stepX);
-            if (centerY >= 0 && centerY < height && centerX >= 0 && centerX < width) {
-              const cr = Math.floor(centerY / chunkH);
-              const cc = Math.floor(centerX / chunkW);
-              const chunkKey = `${cr},${cc}`;
-              for (const cpol of requiredComplexPols) {
-                if (!complexPolMap[cpol]) continue;
-                const chunk = prefetched[cpol][chunkKey];
-                const { re, im } = sampleComplexPixel(chunk, centerY, centerX, cr, cc);
-                bandArrays[`${cpol}_re`][pixIdx] = re;
-                bandArrays[`${cpol}_im`][pixIdx] = im;
-              }
+            for (let ci = 0; ci < activeComplexPols.length; ci++) {
+              const cpol = activeComplexPols[ci];
+              const n = cCount[ci];
+              bandArrays[`${cpol}_re`][pixIdx] = n > 0 ? cRe[ci] / n : 0;
+              bandArrays[`${cpol}_im`][pixIdx] = n > 0 ? cIm[ci] / n : 0;
             }
           }
         }
@@ -4252,7 +4406,19 @@ export async function loadNISARRGBComposite(fileOrUrl, options = {}) {
     _streaming: true,
     _h5chunk: streamReader,
     _chunkCaches: chunkCaches,
+    frequency: activeFreq,
   };
+
+  // Overview tiles from the other (coarser) frequency when it carries every
+  // band this composite needs. Complex terms stay on this grid.
+  const rgbCoarseFreq = allowOverview && !hasComplexData && missingPols.length === 0
+    ? coarseFrequencyFor(h5Datasets, frequencies, activeFreq, requiredPols) : null;
+  if (rgbCoarseFreq) {
+    attachCoarseOverview(result, ['getRGBTile'], () => loadNISARRGBComposite(fileOrUrl, {
+      frequency: rgbCoarseFreq, compositeId, requiredPols, requiredComplexPols: [],
+      _streamReader: streamReader, fetchHeaders, overview: false,
+    }));
+  }
 
   debugLog('[NISAR Loader] RGB composite loaded:', {
     width, height, bounds, worldBounds, crs, compositeId,
@@ -4587,6 +4753,8 @@ export async function loadNISARGCOVFromUrl(url, options = {}) {
     onProgress,
     // W030: load-scoped user-cancel signal (never the per-tile signal, W003).
     signal,
+    // false for the inner overview loader (it must not look for its own).
+    overview: allowOverview = true,
   } = options;
 
   const progress = createLoadProgress(onProgress);
@@ -5795,6 +5963,18 @@ export async function loadNISARGCOVFromUrl(url, options = {}) {
     console.warn('[NISAR Loader] Eager B-tree load failed (will retry lazily):', e.message);
   }
   throwIfAborted(signal);
+
+  // Overview tiles (and the overview prefetch, where a remote load spends its
+  // bytes) from the coarser frequency when it has this term.
+  const coarseFreq = allowOverview
+    ? coarseFrequencyFor(h5Datasets, frequencies, activeFreq, [polarization]) : null;
+  if (coarseFreq) {
+    attachCoarseOverview(result, ['getTile'], () => loadNISARGCOVFromUrl(url, {
+      frequency: coarseFreq, polarization, _streamReader: streamReader,
+      useTransferAcceleration, cloudfrontDomain, fetchHeaders,
+      scopeBbox, assumeEpsg, signal, overview: false,
+    }));
+  }
 
   return result;
 }

@@ -112,6 +112,17 @@ export function createReprojectedTileFetcher({ getTile, width, height, worldBoun
       texCoords[v * 2 + 1] = (rows[v] - pt) / (pb - pt);
     }
     tileData._mesh = { positions, texCoords, indices };
+    // Where this texture sits in image pixels (tile-halo.js): neighbouring
+    // map tiles read their own windows, on their own grids.
+    tileData._srcRect = { x0: pl, x1: pr, y0: pt, y1: pb };
+    // A tile clipped at the image edge reads a smaller window into the same
+    // texture size, so its texels are finer than its neighbours'. Recorded
+    // as the ratio, per axis, so a filter can keep its footprint on the
+    // ground the same (1 for an unclipped tile).
+    tileData._texelOversample = [
+      (Math.ceil(cMax) - Math.floor(cMin)) / (pr - pl),
+      (Math.ceil(rMax) - Math.floor(rMin)) / (pb - pt),
+    ];
     return tileData;
   }
 

@@ -111,7 +111,7 @@ All rendering parameters update on the GPU; no data re-fetch required.
 │  ◉ Single Band  ○ RGB Composite    │
 │                                     │
 │  Composite: [HH / HV / HH÷HV ▾]  │
-│  Available: dual-pol-h, pauli-power │
+│  Available: dual-pol-h, pauli       │
 │                                     │
 │  Per-channel contrast:              │
 │  R (HHHH):  [-25, 0] dB           │
@@ -122,7 +122,7 @@ All rendering parameters update on the GPU; no data re-fetch required.
 
 What's implemented:
 - Single-pol view: dropdown switches between available polarizations
-- RGB composite mode: preset-based (dual-pol-h, dual-pol-v, pauli-power, hh-hv-vv)
+- RGB composite mode: preset-based (dual-pol-h, dual-pol-v, hh-hv-vv; pauli and freeman-durden on full-covariance quad-pol)
 - Per-channel contrast limits (independent for each RGB channel)
 - Auto-selection of best composite based on available polarizations
 - Composite presets with formula channels (ratios, differences, sums)

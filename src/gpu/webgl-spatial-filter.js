@@ -6,6 +6,8 @@
  *
  * Input:  R32F texture (raw SAR linear power)
  * Output: R32F texture (filtered SAR linear power)
+ * Nodata (0, or SARGPULayer's NODATA_SENTINEL standing in for NaN) is left
+ * out of every kernel and written through unchanged.
  *
  * Requires EXT_color_buffer_float for rendering to R32F FBOs.
  *
@@ -52,18 +54,26 @@ uniform sampler2D uInput;
 uniform int uFilterType;  // 1=boxcar, 2=lee, 3=enhanced-lee, 4=frost, 5=gamma-map
 uniform float uENL;
 uniform float uDamping;
+uniform ivec2 uPad;        // input margin in texels (tile halo); output has none
+uniform vec2 uStep;        // texels between kernel taps (1 unless the tile is oversampled)
 
 out vec4 outColor;
 
+// Nodata is 0 or the layer's NODATA_SENTINEL (-3e38): SARGPULayer replaces
+// NaN with the sentinel before upload, so NaN never reaches this shader.
+// Same threshold as isNodata() in the display shader. Averaging a sentinel
+// into a kernel blanks every valid pixel within reach of it.
+bool isData(float v) { return v != 0.0 && v > -1.0e30; }
+
 void main() {
   ivec2 size = textureSize(uInput, 0);
-  ivec2 px = ivec2(gl_FragCoord.xy);
+  ivec2 px = ivec2(gl_FragCoord.xy) + uPad;
 
   float center = texelFetch(uInput, px, 0).r;
 
-  // Nodata: 0 or NaN → pass through as 0
-  if (center == 0.0 || center != center) {
-    outColor = vec4(0.0);
+  // Nodata passes through unchanged, so the display shader still masks it.
+  if (!isData(center)) {
+    outColor = vec4(center, 0.0, 0.0, 1.0);
     return;
   }
 
@@ -71,10 +81,10 @@ void main() {
   float sum = 0.0, sumSq = 0.0, count = 0.0;
   for (int dy = -${halfK}; dy <= ${halfK}; dy++) {
     for (int dx = -${halfK}; dx <= ${halfK}; dx++) {
-      ivec2 c = px + ivec2(dx, dy);
+      ivec2 c = px + ivec2(round(vec2(dx, dy) * uStep));
       if (c.x >= 0 && c.x < size.x && c.y >= 0 && c.y < size.y) {
         float v = texelFetch(uInput, c, 0).r;
-        if (v != 0.0 && v == v) {
+        if (isData(v)) {
           sum += v;
           sumSq += v * v;
           count += 1.0;
@@ -122,10 +132,10 @@ void main() {
       float wSum = 0.0, wTotal = 0.0;
       for (int dy2 = -${halfK}; dy2 <= ${halfK}; dy2++) {
         for (int dx2 = -${halfK}; dx2 <= ${halfK}; dx2++) {
-          ivec2 c2 = px + ivec2(dx2, dy2);
+          ivec2 c2 = px + ivec2(round(vec2(dx2, dy2) * uStep));
           if (c2.x >= 0 && c2.x < size.x && c2.y >= 0 && c2.y < size.y) {
             float v2 = texelFetch(uInput, c2, 0).r;
-            if (v2 != 0.0 && v2 == v2) {
+            if (isData(v2)) {
               float dist = sqrt(float(dx2 * dx2 + dy2 * dy2));
               float w = exp(-alpha * dist);
               wSum += w * v2;
@@ -164,7 +174,7 @@ void main() {
     }
   }
 
-  outColor = vec4(max(filtered, 0.0), 0.0, 0.0, 0.0);
+  outColor = vec4(max(filtered, 0.0), 0.0, 0.0, 1.0);
 }
 `;
 }
@@ -247,6 +257,8 @@ function getProgram(gl, halfK) {
       uFilterType: gl.getUniformLocation(program, 'uFilterType'),
       uENL: gl.getUniformLocation(program, 'uENL'),
       uDamping: gl.getUniformLocation(program, 'uDamping'),
+      uPad: gl.getUniformLocation(program, 'uPad'),
+      uStep: gl.getUniformLocation(program, 'uStep'),
     },
   };
 
@@ -264,21 +276,33 @@ function getProgram(gl, halfK) {
  *
  * @param {WebGL2RenderingContext} gl
  * @param {WebGLTexture} inputTexture - R32F texture with raw SAR power
- * @param {number} width
- * @param {number} height
+ * @param {number} width  - output width
+ * @param {number} height - output height
  * @param {Object} opts
  * @param {string} opts.type - Filter type ('boxcar'|'lee'|'enhanced-lee'|'frost'|'gamma-map')
- * @param {number} [opts.kernelSize=7] - Odd integer 3–15
+ * @param {number} [opts.kernelSize=3] - Odd integer 3–15
  * @param {number} [opts.enl=4] - Equivalent number of looks
  * @param {number} [opts.damping=1.0] - Frost damping factor
+ * @param {number|number[]} [opts.pad=0] - the input texture is (width+2·padX) ×
+ *   (height+2·padY): the tile plus a margin of neighbouring pixels
+ *   (tile-halo.js), so kernels at the tile edge see real data. The output is
+ *   the tile alone. A number, or [padX, padY].
+ * @param {number|number[]} [opts.step=1] - texels between kernel taps, a number
+ *   or [stepX, stepY]. A tile whose texture is finer than its neighbours'
+ *   (a map tile clipped at the image edge) is filtered with wider-spaced taps,
+ *   so the kernel covers the same ground on both sides of the tile boundary.
  * @returns {WebGLTexture|null} Filtered R32F texture, or null on failure
  */
 export function applyWebGLFilter(gl, inputTexture, width, height, {
   type = 'lee',
-  kernelSize = 7,
+  kernelSize = 3,
   enl = 4,
   damping = 1.0,
+  pad = 0,
+  step = 1,
 } = {}) {
+  const [padX, padY] = Array.isArray(pad) ? pad : [pad, pad];
+  const [stepX, stepY] = Array.isArray(step) ? step : [step, step];
   if (!hasColorBufferFloat(gl)) {
     console.warn('[webgl-filter] EXT_color_buffer_float not available, cannot filter on GPU');
     return null;
@@ -294,6 +318,33 @@ export function applyWebGLFilter(gl, inputTexture, width, height, {
 
   try {
     const { program, loc } = getProgram(gl, halfK);
+
+    // ── Save GL state ───────────────────────────────────────────────
+    // This pass runs inside deck.gl's layer update, on deck's context, with
+    // whatever state its last draw left. Blending in particular is on, and
+    // an alpha-blended write of this shader's output leaves the target
+    // untouched: the filtered texture stayed all zero and the image vanished.
+    const prevProgram = gl.getParameter(gl.CURRENT_PROGRAM);
+    const prevViewport = gl.getParameter(gl.VIEWPORT);
+    const prevFbo = gl.getParameter(gl.FRAMEBUFFER_BINDING);
+    const prevActiveTexture = gl.getParameter(gl.ACTIVE_TEXTURE);
+    const prevVao = gl.getParameter(gl.VERTEX_ARRAY_BINDING);
+    const prevColorMask = gl.getParameter(gl.COLOR_WRITEMASK);
+    const caps = [gl.BLEND, gl.DEPTH_TEST, gl.STENCIL_TEST, gl.SCISSOR_TEST, gl.CULL_FACE, gl.RASTERIZER_DISCARD];
+    const prevCaps = caps.map((cap) => gl.isEnabled(cap));
+    gl.activeTexture(gl.TEXTURE0);
+    const prevTexture0 = gl.getParameter(gl.TEXTURE_BINDING_2D);
+
+    const restore = () => {
+      gl.bindTexture(gl.TEXTURE_2D, prevTexture0);
+      gl.activeTexture(prevActiveTexture);
+      gl.bindVertexArray(prevVao);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, prevFbo);
+      gl.viewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+      gl.useProgram(prevProgram);
+      gl.colorMask(prevColorMask[0], prevColorMask[1], prevColorMask[2], prevColorMask[3]);
+      caps.forEach((cap, i) => (prevCaps[i] ? gl.enable(cap) : gl.disable(cap)));
+    };
 
     // ── Create output R32F texture ──────────────────────────────────
     const outputTexture = gl.createTexture();
@@ -313,26 +364,19 @@ export function applyWebGLFilter(gl, inputTexture, width, height, {
     const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
     if (status !== gl.FRAMEBUFFER_COMPLETE) {
       console.error('[webgl-filter] FBO incomplete:', status);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      restore();
       gl.deleteFramebuffer(fbo);
       gl.deleteTexture(outputTexture);
       return null;
     }
 
-    // ── Save GL state ───────────────────────────────────────────────
-    const prevProgram = gl.getParameter(gl.CURRENT_PROGRAM);
-    const prevViewport = gl.getParameter(gl.VIEWPORT);
-    const prevFbo = gl.getParameter(gl.FRAMEBUFFER_BINDING);
-    const prevActiveTexture = gl.getParameter(gl.ACTIVE_TEXTURE);
-    const prevVao = gl.getParameter(gl.VERTEX_ARRAY_BINDING);
-
     // ── Execute filter pass ─────────────────────────────────────────
     gl.useProgram(program);
     gl.viewport(0, 0, width, height);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    for (const cap of caps) gl.disable(cap);
+    gl.colorMask(true, true, true, true);
 
     // Bind input texture to unit 0
-    gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, inputTexture);
 
     // Set uniforms
@@ -340,18 +384,15 @@ export function applyWebGLFilter(gl, inputTexture, width, height, {
     gl.uniform1i(loc.uFilterType, filterTypeId);
     gl.uniform1f(loc.uENL, enl);
     gl.uniform1f(loc.uDamping, damping);
+    gl.uniform2i(loc.uPad, padX, padY);
+    gl.uniform2f(loc.uStep, stepX, stepY);
 
     // Draw fullscreen quad
     const vao = getQuadVAO(gl);
     gl.bindVertexArray(vao);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
 
-    // ── Restore GL state ────────────────────────────────────────────
-    gl.bindVertexArray(prevVao);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, prevFbo);
-    gl.viewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
-    gl.useProgram(prevProgram);
-    gl.activeTexture(prevActiveTexture);
+    restore();
 
     // Clean up FBO (the output texture survives)
     gl.deleteFramebuffer(fbo);

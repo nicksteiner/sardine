@@ -52,7 +52,7 @@ export const SARViewer = forwardRef(function SARViewer({
   correctionLayers = null,       // GUNW: {ionosphere, troposphereWet, ...} each {data, w, h}
   enabledCorrections = null,     // GUNW: Set of enabled correction keys
   speckleFilterType = 'none', // Speckle filter type ('none' | 'boxcar' | 'lee' | etc.)
-  speckleKernelSize = 7,      // Speckle filter kernel size (3–11, odd)
+  speckleKernelSize = 3,      // Speckle filter kernel size (3–11, odd)
   rgbSaturation = 1.0,        // RGB saturation boost (1.0 = neutral)
   colorblindMode = 'off',     // Colorblind-safe RGB remap ('off'|'deuteranopia'|'protanopia'|'tritanopia')
   classMode = false,          // Render integer labels via an embedded class palette

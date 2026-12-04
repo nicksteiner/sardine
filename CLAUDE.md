@@ -76,6 +76,7 @@ sardine/
 │   │   ├── annotation-io.js    # markup ⇄ GeoJSON w/ versioned properties schema (W004)
 │   │   ├── export-sidecar.js   # {output}.tif.json provenance sidecar (W005)
 │   │   ├── deep-link.js        # ?url= + render-param links (W008)
+│   │   ├── scene-collection.js # tagged scene groups as STAC ItemCollections; server/make-catalog.mjs builds them (docs/SCENE_COLLECTIONS.md)
 │   │   ├── view-frame.js       # scene-world ⇄ screen contract for overlays/export in native + basemap views (rc.7)
 │   │   ├── measure.js          # ground distance/area for marks (haversine via proj4) + formatters (rc.7)
 │   │   ├── sar-composites.js / sar-indices.js  # RGB presets + RVI-family indices

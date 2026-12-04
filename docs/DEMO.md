@@ -50,7 +50,8 @@ first paint looks right):
 http://localhost:5173/?nisar=<url-encoded .h5 URL above>&min=-16&max=2&db=1
 ```
 
-Load the default **Frequency B / HHHH** and click **LOAD DATASET**.
+Load the default **HHHH** and click **LOAD DATASET** (frequency A; the full-frame
+overview is drawn from frequency B automatically — there is no A/B selector for GCOV).
 Delmarva peninsula, the Bay's dendritic tributaries, and Baltimore–Washington
 urban texture render across the full frame:
 
@@ -65,6 +66,10 @@ partial frame, mostly ocean — see
 [demo-2026-07-10-indus-delta.png](images/demo-2026-07-10-indus-delta.png)).
 
 ### Frequency A behavior (progressive overview ladder)
+
+> **Superseded when the granule has a frequency B** (December 2026): the full-frame
+> overview is drawn from B and the ladder below is not used. It still applies to
+> A-only granules and to `?freq=`-pinned links.
 
 Frequency B (~80 m posting) is the browse product and renders the full
 frame fast — demo with it. **Frequency A (10 m, 35k×35k) has no pyramids in

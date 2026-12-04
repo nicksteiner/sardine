@@ -51,7 +51,10 @@ re-emits the full band list.
 | `mode` | — | `single` / `rgb` display mode |
 | `c` | — | view center `lon,lat` |
 | `z` | — | view zoom |
+| `map` | — | basemap on/off, `0`/`1` (W033). The viewer remembers each user's last choice, so a link that needs the basemap must say `map=1`; "Copy share link" always emits it. |
+| `base` | — | basemap style: `positron` (default, omitted), `bright`, `liberty`, `dark` |
 | `model` | — | registry id of a model to run on the region, e.g. `river-ice-unet-l`. Requires `bbox=` or `wkt=`; the model runs on that ROI as soon as the scene loads, and the overlay appears in the Models panel. Unknown ids are reported in the status log, never substituted. "Copy share link" emits it when a model overlay is active. |
+| `catalog` | — | URL of a scene collection (GeoJSON / STAC items, see [SCENE_COLLECTIONS.md](SCENE_COLLECTIONS.md)). Opens the Scene Collection panel with its tag filters and footprints; may be combined with `url=` to also open one scene. Relative URLs resolve against the page, e.g. `catalog=/data/catalog.geojson` in server mode. |
 
 Short keys win when both spellings are present. "Copy share link" emits short keys and
 omits defaults to keep URLs paste-friendly; it uses `?url=` when the extension

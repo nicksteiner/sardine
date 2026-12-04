@@ -80,4 +80,7 @@ test/_*
 # `npm run export:model` (see docs/RIVER_ICE_MODEL.md). Commit to git-lfs or
 # publish alongside the build rather than into git history.
 app/public/models/*.onnx
+# …except the small super-resolution nets (1.3 MB, 5 MB), shipped in-repo.
+!app/public/models/sar-sr-x2-l.onnx
+!app/public/models/real-esrgan-x4.onnx
 tools/__pycache__/

@@ -2,6 +2,37 @@ import { TileLayer } from '@deck.gl/geo-layers';
 import { computeRGBBands } from '../utils/sar-composites.js';
 import { SARGPULayer } from './SARGPULayer.js';
 import { debugLog } from '../utils/debug-log.js';
+import { buildHalo, tileSourceRect, rectsTouch } from './tile-halo.js';
+import { estimateLocalENL, levelENL } from '../utils/enl-estimate.js';
+
+/** RGB bands of a composite tile, computed once per tile and composite. */
+function rgbBandsOf(tileData) {
+  if (!tileData._rgbCache || tileData._rgbCache.compositeId !== tileData.compositeId) {
+    tileData._rgbCache = {
+      compositeId: tileData.compositeId,
+      bands: computeRGBBands(tileData.bands, tileData.compositeId, tileData.width),
+    };
+  }
+  return tileData._rgbCache.bands;
+}
+
+/** The float bands a tile is drawn from: {R,G,B}, {data}, or null. */
+function displayBandsOf(tileData) {
+  if (!tileData) return null;
+  if (tileData.bands && tileData.compositeId) return rgbBandsOf(tileData);
+  if (tileData.data) return { data: tileData.data };
+  return null;
+}
+
+// Stable ids for tile contents, so a halo is rebuilt only when the set of
+// neighbours it was built from changes.
+const _contentIds = new WeakMap();
+let _nextContentId = 1;
+function contentId(obj) {
+  let id = _contentIds.get(obj);
+  if (!id) { id = _nextContentId++; _contentIds.set(obj, id); }
+  return id;
+}
 
 /**
  * SARTileLayer - A deck.gl TileLayer specialized for SAR imagery
@@ -12,6 +43,14 @@ import { debugLog } from '../utils/debug-log.js';
  * Speckle filtering is handled by SARGPULayer via WebGL2 FBO render-to-texture
  * passes — the filter runs entirely on the GPU with no CPU readback.
  * The WebGPU compute path (spatial-filter.js) is retained for the export pipeline.
+ *
+ * Each tile is filtered on its own texture, so the layer hands SARGPULayer a
+ * padded copy with a margin sampled from the loaded neighbours (tile-halo.js).
+ * Without it kernels stop at the tile edge and tile boundaries show as seams.
+ *
+ * The filter's ENL is estimated from the tiles on screen, one value per zoom
+ * level (enl-estimate.js): an overview has many more looks than the native
+ * grid, and a fixed ENL turns the adaptive filters into a plain mean there.
  */
 export class SARTileLayer extends TileLayer {
   static componentName = 'SARTileLayer';
@@ -44,7 +83,7 @@ export class SARTileLayer extends TileLayer {
       correctionLayers = null, // {ionosphere, troposphereWet, ...} each {data, width, height}
       enabledCorrections = null, // Set of enabled correction keys
       speckleFilterType = 'none',
-      speckleKernelSize = 7,
+      speckleKernelSize = 3,
       pixelMode = false,
       classMode = false,
       classPalette = null,
@@ -119,6 +158,8 @@ export class SARTileLayer extends TileLayer {
         const filterProps = {
           speckleFilterType,
           speckleKernelSize,
+          filterHalo: subProps._filterHalo || null,
+          speckleENL: subProps._speckleENL || 4,
           pixelMode,
           classMode,
           classPalette,
@@ -131,13 +172,7 @@ export class SARTileLayer extends TileLayer {
           // bands or compositeId change, not on every visual prop update
           // (contrast, colormap, stretch). This avoids ~65K Float32Array
           // operations per tile on every slider drag.
-          if (!tileData._rgbCache || tileData._rgbCache.compositeId !== tileData.compositeId) {
-            tileData._rgbCache = {
-              compositeId: tileData.compositeId,
-              bands: computeRGBBands(tileData.bands, tileData.compositeId, tileData.width),
-            };
-          }
-          const rgbBands = tileData._rgbCache.bands;
+          const rgbBands = rgbBandsOf(tileData);
 
           return new SARGPULayer({
             id: `${subProps.id}-gpu-rgb`,
@@ -288,7 +323,129 @@ export class SARTileLayer extends TileLayer {
       },
 
       ...otherProps,
+
+      // Read by the halo methods below.
+      _haloPad: props.tileHalo !== false && speckleFilterType && speckleFilterType !== 'none'
+        ? (Math.max(3, Math.min(15, speckleKernelSize | 1)) - 1) / 2 : 0,
     });
+  }
+
+  renderSubLayers(props) {
+    const halfK = this.props._haloPad;
+    if (!halfK || !props.data) return super.renderSubLayers(props);
+    const z = props.tile.index?.z;
+    const enlByZ = this._enlByZ();
+    if (!(z in enlByZ)) enlByZ[z] = this._levelENL(z);
+    return super.renderSubLayers({
+      ...props,
+      _filterHalo: this._haloFor(props.tile, props.data, halfK),
+      _speckleENL: enlByZ[z],
+    });
+  }
+
+  /** ENL in use per zoom level; lives in layer state so it survives re-renders. */
+  _enlByZ() {
+    if (!this.state._enlByZ) this.state._enlByZ = {};
+    return this.state._enlByZ;
+  }
+
+  /** ENL for a zoom level from the loaded tiles' data (4 if none can be estimated). */
+  _levelENL(z) {
+    const estimates = [];
+    for (const t of this.state.tileset?.tiles || []) {
+      const c = t.content;
+      if (!c || t.index?.z !== z) continue;
+      if (c._enlEstimate === undefined) {
+        // First display band: for composites that is a power band; ratio and
+        // decomposition bands are filtered with the same value.
+        const bands = displayBandsOf(c);
+        const band = bands && (bands.data || bands.R);
+        c._enlEstimate = band ? estimateLocalENL(band, c.width, c.height) : null;
+      }
+      estimates.push(c._enlEstimate);
+    }
+    return levelENL(estimates);
+  }
+
+  // A neighbour arriving changes the margin of the tiles around it: let those
+  // re-render (a halo is rebuilt only if its neighbour set changed).
+  // It can also move the level's ENL, which every tile of the level shares.
+  _onTileLoad(tile) {
+    super._onTileLoad(tile);
+    const halfK = this.props._haloPad;
+    if (!halfK || !tile.content) return;
+    const z = tile.index?.z;
+    const enlByZ = this._enlByZ();
+    const enl = this._levelENL(z);
+    const enlChanged = enlByZ[z] !== enl;
+    if (enlChanged) {
+      debugLog(`[SARTileLayer] speckle ENL at z=${z}: ${enlByZ[z] ?? '—'} → ${enl.toFixed(1)}`);
+      enlByZ[z] = enl;
+    }
+    const rect = tileSourceRect(tile, tile.content);
+    for (const t of this.state.tileset?.tiles || []) {
+      if (t === tile || !t.content || t.index?.z !== z) continue;
+      if (enlChanged) { t.layers = null; continue; }
+      const g = rect && this._haloGeometry(t, t.content, halfK);
+      if (g && rectsTouch(g.rect, rect, g.marginX, g.marginY)) t.layers = null;
+    }
+  }
+
+  /** A tile's source rect, tap spacing and margin (texels and rect units). */
+  _haloGeometry(tile, tileData, halfK) {
+    const rect = tileSourceRect(tile, tileData);
+    const { width, height } = tileData;
+    if (!rect || !width || !height) return null;
+    const step = (tileData._texelOversample || [1, 1]).map((v) => (Number.isFinite(v) && v > 1 ? v : 1));
+    // Bounded: a sliver tile at the image edge can be oversampled many times.
+    const pad = step.map((v) => Math.min(96, Math.ceil(halfK * v)));
+    return {
+      rect, step, pad,
+      marginX: Math.abs(rect.x1 - rect.x0) / width * pad[0],
+      marginY: Math.abs(rect.y1 - rect.y0) / height * pad[1],
+    };
+  }
+
+  /**
+   * The tile's bands with a margin sampled from same-zoom neighbours, as
+   * {pad, step, width, height, bands}. Cached on the tile data. Null when the
+   * filter can run on the tile as it is: no neighbour loaded and unit taps.
+   */
+  _haloFor(tile, tileData, halfK) {
+    const bands = displayBandsOf(tileData);
+    const g = bands && this._haloGeometry(tile, tileData, halfK);
+    if (!g) return null;
+    const { width, height } = tileData;
+
+    const neighbors = [];
+    for (const t of this.state.tileset?.tiles || []) {
+      const c = t.content;
+      if (t === tile || !c || c === tileData || t.index?.z !== tile.index?.z) continue;
+      const r = tileSourceRect(t, c);
+      if (!r || !c.width || !c.height || !rectsTouch(g.rect, r, g.marginX, g.marginY)) continue;
+      const b = displayBandsOf(c);
+      if (b) neighbors.push({ content: c, bands: b, rect: r });
+    }
+
+    const key = `${g.pad}|${tileData.compositeId || ''}|${neighbors.map((n) => contentId(n.content)).sort((a, b) => a - b).join(',')}`;
+    if (tileData._haloCache?.key === key) return tileData._haloCache.halo;
+
+    let halo = null;
+    if (neighbors.length || g.step[0] > 1 || g.step[1] > 1) {
+      const padded = {};
+      for (const name of Object.keys(bands)) {
+        padded[name] = buildHalo(
+          { data: bands[name], width, height, rect: g.rect },
+          neighbors.filter((n) => n.bands[name]).map((n) => ({
+            data: n.bands[name], width: n.content.width, height: n.content.height, rect: n.rect,
+          })),
+          g.pad[0], g.pad[1],
+        );
+      }
+      halo = { pad: g.pad, step: g.step, width: width + 2 * g.pad[0], height: height + 2 * g.pad[1], bands: padded };
+    }
+    tileData._haloCache = { key, halo };
+    return halo;
   }
 }
 

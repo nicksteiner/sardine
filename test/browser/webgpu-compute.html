@@ -1,0 +1,217 @@
+<!doctype html><html><body><pre id="o">running…</pre>
+<script type="module">
+const o = document.getElementById('o');
+const say = (s) => { o.textContent += '\n' + s; console.log('[chk] ' + s); };
+const fails = [];
+const check = (name, ok, detail = '') => { say(`${ok ? 'ok  ' : 'FAIL'} ${name}${detail ? ' — ' + detail : ''}`); if (!ok) fails.push(name); };
+try {
+  const { getDevice, destroyDevice, hasWebGPU } = await import('/src/gpu/webgpu-device.js');
+  const { computeHistogramGPU } = await import('/src/gpu/histogram-compute.js');
+  const { applySpeckleFilter } = await import('/src/gpu/spatial-filter.js');
+  const { computeChannelStats } = await import('/src/utils/stats.js');
+
+  if (!hasWebGPU()) throw new Error('navigator.gpu missing — launch with the WebGPU flags');
+  await getDevice();
+
+  // Speckled power image with a nodata corner (0) and a few NaNs.
+  const W = 300, H = 217, N = W * H;
+  let seed = 12345;
+  const rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
+  const img = new Float32Array(N);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const base = x < W / 2 ? 0.02 : 0.2;
+    img[y * W + x] = (x < 20 && y < 20) ? 0 : base * -Math.log(1 - rnd());
+  }
+  for (let i = 0; i < 50; i++) img[Math.floor(rnd() * N)] = NaN;
+
+  // ── histogram: GPU agrees with CPU ────────────────────────────────────
+  for (const db of [false, true]) {
+    const g = await computeHistogramGPU(img, { useDecibels: db });
+    const c = computeChannelStats(img, db, 256);
+    const binSum = g.bins.reduce((a, b) => a + b, 0);
+    const tol = (c.max - c.min) * 1e-3 + 1e-6;
+    check(`histogram ${db ? 'dB' : 'linear'}: bins sum to count`, binSum === g.count, `${binSum} vs ${g.count}`);
+    check(`histogram ${db ? 'dB' : 'linear'}: count/min/max/mean match CPU`,
+      g.count === c.count && Math.abs(g.min - c.min) < tol && Math.abs(g.max - c.max) < tol && Math.abs(g.mean - c.mean) < tol,
+      `gpu n=${g.count} [${g.min.toFixed(4)}, ${g.max.toFixed(4)}] mean=${g.mean.toFixed(4)} | cpu n=${c.count} [${c.min.toFixed(4)}, ${c.max.toFixed(4)}] mean=${c.mean.toFixed(4)}`);
+    check(`histogram ${db ? 'dB' : 'linear'}: p2/p98 within two bins of CPU`,
+      Math.abs(g.p2 - c.p2) <= 2 * g.binWidth && Math.abs(g.p98 - c.p98) <= 2 * g.binWidth,
+      `gpu ${g.p2.toFixed(4)}/${g.p98.toFixed(4)} cpu ${c.p2.toFixed(4)}/${c.p98.toFixed(4)}`);
+  }
+
+  // Large input, values in every bin, several concurrent calls: the
+  // per-workgroup adds into the shared bins must not lose counts.
+  const big = new Float32Array(3_000_000);
+  for (let i = 0; i < big.length; i++) big[i] = (i % 1000) / 1000 + 0.001;
+  const bigCpu = computeChannelStats(big, false, 256);
+  const bigGpu = await Promise.all([0, 1, 2].map(() => computeHistogramGPU(big, { useDecibels: false })));
+  check('histogram 3M values ×3 concurrent: every bin matches CPU within 0.1%',
+    bigGpu.every((g) => g.count === big.length && g.bins.every((v, b) => Math.abs(v - bigCpu.bins[b]) <= 0.001 * big.length / 256 + 1)),
+    `count ${bigGpu.map((g) => g.count)}`);
+
+  // ── speckle filters: GPU agrees with CPU ──────────────────────────────
+  const maxRel = (a, b) => {
+    let m = 0;
+    for (let i = 0; i < a.length; i++) m = Math.max(m, Math.abs(a[i] - b[i]) / (Math.abs(b[i]) + 1e-6));
+    return m;
+  };
+  const nonzero = (a) => { let n = 0; for (const v of a) if (v > 0) n++; return n; };
+  const opts = { kernelSize: 7, enl: 4 };
+  for (const type of ['boxcar', 'lee', 'enhanced-lee', 'frost', 'gamma-map']) {
+    const c = await applySpeckleFilter(img, W, H, { ...opts, type, _forceBackend: 'cpu' });
+    let g;
+    try { g = await applySpeckleFilter(img, W, H, { ...opts, type, _forceBackend: 'gpu' }); }
+    catch (e) { check(`filter ${type}: GPU matches CPU`, false, String(e.message).slice(0, 400)); continue; }
+    const r = maxRel(g, c);
+    check(`filter ${type}: GPU matches CPU`, r < 1e-2, `max rel diff ${r.toExponential(2)}, nonzero ${nonzero(g)}/${nonzero(c)}`);
+  }
+
+  // ── device loss: the next call must still return real data ────────────
+  const cpuLee = await applySpeckleFilter(img, W, H, { ...opts, type: 'lee', _forceBackend: 'cpu' });
+  destroyDevice();
+  const afterDestroy = await applySpeckleFilter(img, W, H, { ...opts, type: 'lee', _forceBackend: 'gpu' });
+  check('filter on a new device after destroyDevice(): runs on GPU, matches CPU',
+    nonzero(afterDestroy) === nonzero(cpuLee) && maxRel(afterDestroy, cpuLee) < 1e-2,
+    `nonzero ${nonzero(afterDestroy)}/${nonzero(cpuLee)}`);
+
+  // A driver-style loss: the device dies without our code asking for it.
+  const dev = await getDevice();
+  dev.destroy();
+  await dev.lost;
+  const afterLoss = await applySpeckleFilter(img, W, H, { ...opts, type: 'lee', _forceBackend: 'gpu' });
+  check('filter on a new device after an unexpected loss: runs on GPU, matches CPU',
+    nonzero(afterLoss) === nonzero(cpuLee) && maxRel(afterLoss, cpuLee) < 1e-2,
+    `nonzero ${nonzero(afterLoss)}/${nonzero(cpuLee)}`);
+  const hAfter = await computeHistogramGPU(img, { useDecibels: true });
+  check('histogram after device loss: still counts every valid pixel',
+    hAfter && hAfter.count === computeChannelStats(img, true, 256).count, `count ${hAfter?.count}`);
+
+  // ── validation errors must throw, not return zeros ────────────────────
+  // WebGPU reports them asynchronously instead of throwing, so the CPU
+  // fallback only runs if the code checks an error scope.
+  const dev2 = await getDevice();
+  const realCreate = dev2.createBindGroup.bind(dev2);
+  const bogusLayout = dev2.createBindGroupLayout({ entries: [] });
+  dev2.createBindGroup = (d) => realCreate({ ...d, layout: bogusLayout });
+  let threw = false;
+  try { await applySpeckleFilter(img, W, H, { ...opts, type: "lee", _forceBackend: "gpu" }); } catch { threw = true; }
+  check('filter: a GPU validation error throws on the forced-GPU path', threw);
+  const fellBack = await applySpeckleFilter(img, W, H, { ...opts, type: 'lee' });
+  check('filter: a GPU validation error falls back to CPU by default', maxRel(fellBack, cpuLee) === 0);
+  let hThrew = false, hRes = null;
+  try { hRes = await computeHistogramGPU(img, { useDecibels: true }); } catch { hThrew = true; }
+  check('histogram: a GPU validation error throws or returns null', hThrew || hRes === null);
+  dev2.createBindGroup = realCreate;
+
+  // ── on-screen WebGL filter: same answer as CPU, nodata stays nodata ───
+  // The layer uploads NaN as NODATA_SENTINEL; the filter must not average
+  // the sentinel into its neighbours.
+  const { applyWebGLFilter } = await import('/src/gpu/webgl-spatial-filter.js');
+  const { NODATA_SENTINEL } = await import('/src/layers/SARGPULayer.js');
+  const gl = document.createElement('canvas').getContext('webgl2');
+  gl.getExtension('EXT_color_buffer_float');
+  // The state deck.gl leaves behind when the layer runs the filter: with
+  // alpha blending on, a write with alpha 0 changes nothing.
+  gl.getExtension('EXT_float_blend');
+  gl.enable(gl.BLEND);
+  gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  gl.enable(gl.DEPTH_TEST);
+  gl.enable(gl.SCISSOR_TEST);
+  gl.scissor(0, 0, 8, 8);
+  const asUploaded = Float32Array.from(img, (v) => (v === v ? v : NODATA_SENTINEL));
+  // A NaN block as well as the scattered NaNs (a swath edge, in miniature).
+  const imgEdge = img.slice();
+  for (let y = 100; y < 140; y++) for (let x = 200; x < 260; x++) imgEdge[y * W + x] = NaN;
+  const edgeUploaded = Float32Array.from(imgEdge, (v) => (v === v ? v : NODATA_SENTINEL));
+  const glFilter = (data, type) => {
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, W, H, 0, gl.RED, gl.FLOAT, data);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    const out = applyWebGLFilter(gl, tex, W, H, { ...opts, type });
+    if (!out) return null;
+    const fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, out, 0);
+    const px = new Float32Array(W * H);
+    gl.readPixels(0, 0, W, H, gl.RED, gl.FLOAT, px);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return px;
+  };
+  for (const [label, src, uploaded] of [['scattered NaN', img, asUploaded], ['NaN block', imgEdge, edgeUploaded]]) {
+    for (const type of ['boxcar', 'lee', 'enhanced-lee', 'frost', 'gamma-map']) {
+      const c = await applySpeckleFilter(src, W, H, { ...opts, type, _forceBackend: 'cpu' });
+      const g = glFilter(uploaded, type);
+      if (!g) { check(`WebGL filter ${type} (${label})`, false, 'no output texture'); continue; }
+      let worst = 0, wrongValid = 0, nodataLost = 0;
+      for (let i = 0; i < c.length; i++) {
+        const srcNodata = !(src[i] === src[i]) || src[i] === 0;
+        if (srcNodata) { if (g[i] > 0) nodataLost++; continue; }   // must stay 0 or sentinel
+        if (!(g[i] > 0)) { wrongValid++; continue; }
+        worst = Math.max(worst, Math.abs(g[i] - c[i]) / (Math.abs(c[i]) + 1e-6));
+      }
+      check(`WebGL filter ${type} (${label}): matches CPU, nodata preserved`,
+        worst < 1e-2 && wrongValid === 0 && nodataLost === 0,
+        `max rel diff ${worst.toExponential(2)}, valid pixels blanked ${wrongValid}, nodata filled ${nodataLost}`);
+    }
+  }
+  check('WebGL filter: leaves the caller\'s GL state as it found it',
+    gl.isEnabled(gl.BLEND) && gl.isEnabled(gl.DEPTH_TEST) && gl.isEnabled(gl.SCISSOR_TEST));
+  // ── tile seams: two tiles filtered with a halo = the image filtered whole ──
+  const { buildHalo } = await import('/src/layers/tile-halo.js');
+  {
+    const T = 96, PAD = 3;                       // 7×7 kernel
+    const whole = new Float32Array(2 * T * T);   // 2T wide, T tall
+    for (let i = 0; i < whole.length; i++) whole[i] = 0.05 * -Math.log(1 - rnd()) + 1e-4;
+    const cutTile = (c0) => {
+      const d = new Float32Array(T * T);
+      for (let y = 0; y < T; y++) d.set(whole.subarray(y * 2 * T + c0, y * 2 * T + c0 + T), y * T);
+      return { data: d, width: T, height: T, rect: { x0: c0, x1: c0 + T, y0: 0, y1: T } };
+    };
+    const left = cutTile(0), right = cutTile(T);
+    const run = (data, inW, inH, outW, outH, pad) => {
+      const tex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, inW, inH, 0, gl.RED, gl.FLOAT, data);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      const out = applyWebGLFilter(gl, tex, outW, outH, { type: 'lee', kernelSize: 2 * PAD + 1, enl: 4, pad });
+      const fbo = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, out, 0);
+      const px = new Float32Array(outW * outH);
+      gl.readPixels(0, 0, outW, outH, gl.RED, gl.FLOAT, px);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      return px;
+    };
+    const ref = run(whole, 2 * T, T, 2 * T, T, 0);
+    const seamErr = (l, r) => {
+      let m = 0;   // the PAD columns either side of the boundary
+      for (let y = 0; y < T; y++) for (let k = 0; k < PAD; k++) {
+        const a = l[y * T + (T - 1 - k)], b = ref[y * 2 * T + (T - 1 - k)];
+        const c = r[y * T + k], d = ref[y * 2 * T + T + k];
+        m = Math.max(m, Math.abs(a - b) / b, Math.abs(c - d) / d);
+      }
+      return m;
+    };
+    const bare = seamErr(run(left.data, T, T, T, T, 0), run(right.data, T, T, T, T, 0));
+    const P = T + 2 * PAD;
+    const haloed = seamErr(
+      run(buildHalo(left, [right], PAD), P, P, T, T, PAD),
+      run(buildHalo(right, [left], PAD), P, P, T, T, PAD));
+    check('tile seam: with a halo the boundary matches the whole-image filter', haloed < 1e-5 && bare > 1e-2,
+      `boundary error with halo ${haloed.toExponential(2)}, without ${bare.toExponential(2)}`);
+  }
+
+  // Nodata must come back as the layer's nodata, so the display shader masks it.
+  const gNodata = glFilter(edgeUploaded, 'lee');
+  check('WebGL filter: a sentinel pixel stays the sentinel', gNodata && gNodata[120 * W + 230] === NODATA_SENTINEL,
+    `got ${gNodata?.[120 * W + 230]}`);
+
+  window.__done = { ok: fails.length === 0, fails };
+} catch (e) {
+  say('ERROR ' + (e?.stack || e));
+  window.__done = { ok: false, error: String(e) };
+}
+</script></body></html>

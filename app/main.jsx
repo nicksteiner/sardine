@@ -20,7 +20,7 @@ import { Button, CloseButton, Field, Section, Panel, Toolbar, Dialog } from '../
 import { setWorkerCount as setPoolWorkerCount, getWorkerPoolInfo } from '../src/loaders/h5chunk.js';
 import { validateWKT } from '../src/utils/wkt.js';
 import { computeSubsetBounds, reprojectBbox, bboxToPixelRange, roiIntersectsFile } from '../src/utils/roi-subset.js';
-import { autoSelectComposite, getAvailableComposites, getRequiredDatasets, getRequiredComplexDatasets, SAR_COMPOSITES, rgbContrastFromBandStats } from '../src/utils/sar-composites.js';
+import { autoSelectComposite, getAvailableComposites, pickDefaultDataset, getRequiredDatasets, getRequiredComplexDatasets, SAR_COMPOSITES, rgbContrastFromBandStats } from '../src/utils/sar-composites.js';
 import { getAvailableIndices, SAR_INDICES } from '../src/utils/sar-indices.js';
 import { DataDiscovery } from '../src/components/DataDiscovery.jsx';
 import { isNISARFile, isCOGFile } from '../src/utils/bucket-browser.js';
@@ -38,7 +38,8 @@ import { OverviewMap } from '../src/components/OverviewMap.jsx';
 import { SatelliteMap } from '../src/components/SatelliteMap.jsx';
 import { HistogramPanel } from '../src/components/Histogram.jsx';
 import { HistogramOverlay } from '../src/components/HistogramOverlay.jsx';
-import { exportFigure, exportFigureWithOverlays, exportFigureSideBySide, exportFigureGrid, exportRGBColorbar, downloadBlob, detectVendor, buildAttribution, VENDOR_OPTIONS, DEFAULT_PROCESSOR } from '../src/utils/figure-export.js';
+import { exportFigure, exportFigureWithOverlays, exportFigureSideBySide, exportFigureGrid, exportRGBColorbar, downloadBlob, detectVendor, buildAttribution, VENDOR_OPTIONS } from '../src/utils/figure-export.js';
+import { DEFAULT_FINAL_WIDTH_MM, FINAL_WIDTHS_MM } from '../src/utils/figure-style.js';
 import {
   proxyUrl as proxyUrlShared,
   unproxyUrl,
@@ -88,6 +89,10 @@ import { trainLogistic, evaluateModel, predictLogistic } from '../src/ml/trainer
 import { datasetFromClassRegions, stratifiedSplit } from '../src/ml/dataset.js';
 import { debugLog } from '../src/utils/debug-log.js';
 import { toDb } from '../src/utils/stats.js';
+
+// Chunks one statistics tile may read per band (getRGBTile maxChunks): a
+// histogram needs a spread of samples, not every chunk under the region.
+const STATS_TILE_MAX_CHUNKS = 16;
 
 // Colormap <select> contents — shared by the base colormap and the colormap band.
 const COLORMAP_OPTION_GROUPS = (
@@ -411,7 +416,7 @@ const EMPTY_STATE_HINTS = {
   'local-tif': 'Drop one or more SAR GeoTIFFs here, or choose them below. Multiple files load as a mosaic.',
   remote: 'Paste a direct URL to a GCOV granule or a Cloud Optimized GeoTIFF. Only the chunks in view are fetched.',
   cog: 'Paste a URL to a Cloud Optimized GeoTIFF. Only the tiles in view are fetched.',
-  catalog: 'Load a GeoJSON scene catalog, then pick a scene from it.',
+  catalog: 'Load a scene collection (GeoJSON / STAC items), filter it by tag, then pick a scene — or tick several to compare.',
   cmr: 'Search NASA CMR for a granule, pick one, then load a dataset from it.',
 };
 
@@ -553,7 +558,7 @@ function App() {
   // NISAR-specific state
   const [nisarFile, setNisarFile] = useState(null);
   const [nisarDatasets, setNisarDatasets] = useState([]);
-  const [selectedFrequency, setSelectedFrequency] = useState('B');
+  const [selectedFrequency, setSelectedFrequency] = useState('A');
   const [selectedPolarization, setSelectedPolarization] = useState('HHHH');
 
   // NISAR product type detection (auto-detected on file open)
@@ -603,6 +608,20 @@ function App() {
   const [availableIndices, setAvailableIndices] = useState([]);
   const [indexId, setIndexId] = useState('rvi');
   const [indexForm, setIndexForm] = useState('dual');
+
+  // The Composite menu lists what the selected frequency can form. A composite
+  // reads every term from one grid, and A and B often differ (quad-pol
+  // covariance on A, dual-pol on B) — a preset offered from the other
+  // frequency's bands would draw with empty channels.
+  useEffect(() => {
+    if (nisarProductType !== 'GCOV' || nisarDatasets.length === 0) return;
+    const list = getAvailableComposites(nisarDatasets, selectedFrequency);
+    setAvailableComposites(list);
+    if (displayMode === 'multi-temporal' || !compositeId) return;
+    if (list.some(c => c.id === compositeId)) return;
+    setCompositeId(list[0]?.id ?? null);
+    if (list.length === 0 && displayMode === 'rgb') setDisplayMode('single');
+  }, [nisarDatasets, selectedFrequency, nisarProductType, displayMode, compositeId]);
 
   // True for any RGB-flavoured display mode (standard composite or multi-temporal)
   const isRGBDisplayMode = displayMode === 'rgb' || displayMode === 'multi-temporal';
@@ -721,17 +740,24 @@ function App() {
   const [gamma, setGamma] = useState(1.0);
   const [rgbSaturation, setRgbSaturation] = useState(1.0);
   const [colorblindMode, setColorblindMode] = useState('off');
-  // Attribution stamp for PNG exports. Processor defaults to Nick Steiner but
-  // any user can override; both vendor and processor persist in localStorage.
+  // Attribution stamp for figure exports — off by default. When on: vendor
+  // copyright (+ CSDA) and an optional "Processed by" name with no default;
+  // vendor and name persist in localStorage.
   const [attributionEnabled, setAttributionEnabled] = useState(false);
   // Figure export theme: 'publication' (light, default) or 'dark' (presentation).
   const [figureTheme, setFigureTheme] = useState(() => {
     try { return localStorage.getItem('sardine.figureTheme') || 'publication'; } catch { return 'publication'; }
   });
-  // Figure coordinate grid: 'lines' (full gridlines), 'ticks' (edge ticks +
-  // labels only), or 'off'.
+  // Figure coordinate grid: 'ticks' (labelled axis ticks, the default —
+  // journals ask for no gridlines over the image), 'lines' (adds gridlines),
+  // or 'off'.
   const [figureGridMode, setFigureGridMode] = useState(() => {
-    try { return localStorage.getItem('sardine.figureGrid') || 'lines'; } catch { return 'lines'; }
+    try { return localStorage.getItem('sardine.figureGrid') || 'ticks'; } catch { return 'ticks'; }
+  });
+  // Final printed width of a publication figure (mm). Type is set in points at
+  // this width: Nature 89 / 120 / 183 mm for one / one-and-a-half / two columns.
+  const [figureWidthMm, setFigureWidthMm] = useState(() => {
+    try { return Number(localStorage.getItem('sardine.figureWidthMm')) || DEFAULT_FINAL_WIDTH_MM; } catch { return DEFAULT_FINAL_WIDTH_MM; }
   });
   // Custom colorbar caption for figure exports; empty → auto ('dB' / 'linear').
   const [colorbarLabel, setColorbarLabel] = useState(() => {
@@ -767,7 +793,7 @@ function App() {
   const [incidenceAngleGrid, setIncidenceAngleGrid] = useState(null); // {data, width, height}
   const [incidenceScatterData, setIncidenceScatterData] = useState(null);
   const [speckleFilterType, setSpeckleFilterType] = useState('none'); // 'none' | 'boxcar' | 'lee' | 'enhanced-lee' | 'frost' | 'gamma-map'
-  const [speckleKernelSize, setSpeckleKernelSize] = useState(7);      // 3, 5, 7, 9, 11
+  const [speckleKernelSize, setSpeckleKernelSize] = useState(3);      // 3, 5, 7, 9, 11
   const [exportMultilookWindow, setExportMultilookWindow] = useState(4); // Multilook window for export (1, 2, 4, 8, 16)
   const [exportMode, setExportMode] = useState('raw'); // 'raw' (Float32) | 'rendered' (RGBA with dB/colormap)
   const [roi, setROI] = useState(null); // ROI rectangle { left, top, width, height } in image pixels, or null
@@ -840,6 +866,24 @@ function App() {
 
   // Scene catalog overlay layers (from SceneCatalog component)
   const [catalogLayers, setCatalogLayers] = useState([]);
+  // Scene collection: ?catalog= URL to auto-load, and the (tag-filtered)
+  // footprints the catalog panel hands to the overview map.
+  const [catalogInitialUrl, setCatalogInitialUrl] = useState(null);
+  const [catalogFootprints, setCatalogFootprints] = useState([]);
+  const hasCatalogFootprints = catalogFootprints.length > 0;
+  // Opening a scene changes fileType (cog / nisar-gunw); the collection must
+  // stay on screen through that, so "a collection is open" is its own state.
+  // Set whenever the source becomes 'catalog', cleared only when the user
+  // picks another source from the menu.
+  const [catalogOpen, setCatalogOpen] = useState(false);
+  const catalogPickRef = useRef(0);
+  const catalogOpenRef = useRef(false);
+  catalogOpenRef.current = catalogOpen;
+  useEffect(() => { if (fileType === 'catalog') setCatalogOpen(true); }, [fileType]);
+  useEffect(() => {
+    // Footprints are the point of a collection — show the map they live on.
+    if (catalogOpen && hasCatalogFootprints) setOverviewMapVisible(true);
+  }, [catalogOpen, hasCatalogFootprints]);
 
   // STAC search overlay layers
   const [stacLayers, setStacLayers] = useState([]);
@@ -952,12 +996,28 @@ function App() {
   // loads. One-shot like the pins: applyDeepLinkRoi consumes it. The loader
   // reads it (pre-consumption) to scope chunk prefetch to the region.
   const deepLinkRoiRef = useRef(null);
+  // Basemap-mode counterpart of the region fit: MapViewer fits the whole
+  // scene on load and ignores viewCenter/viewZoom (those are in the file
+  // CRS), so hand it the WGS84 bbox to fit instead. One value per link.
+  const [mapFitBbox, setMapFitBbox] = useState(null);
   // W016: a bbox/wkt deep link bounds the fetch to the region, so the
   // click-to-load guard (NISAR files are large) doesn't apply — auto-load.
   const deepLinkAutoLoad = useRef(false);
   const handleLoadRemoteNISARRef = useRef(null);
+  // Latest local-file load handler, for callers defined before it (the scene
+  // collection opens GUNW through the local-file path and loads right away).
+  const handleLoadNISARRef = useRef(null);
   useEffect(() => {
-    const { dataUrl, dataUrls, dataType, view, compare, localFile } = parseShareLink();
+    const { dataUrl, dataUrls, dataType, view, compare, localFile, catalogUrl } = parseShareLink();
+
+    // ?catalog=: open the Scene Catalog panel on a tagged scene collection.
+    if (catalogUrl && !(Array.isArray(compare) && compare.length > 0)) {
+      setCatalogInitialUrl(catalogUrl);
+      if (!dataUrl) {
+        setFileType('catalog');
+        setOverviewMapVisible(true);
+      }
+    }
 
     // Multi-panel compare link (?compare=): open the synced grid and seed its
     // panels from the URL list. Same-origin/CORS-friendly COG URLs load
@@ -1002,6 +1062,7 @@ function App() {
         // Explicit c/z in the link wins over the region fit.
         fitView: !(Array.isArray(view.viewCenter) || Number.isFinite(view.viewZoom)),
       };
+      if (deepLinkRoiRef.current.fitView) setMapFitBbox(view.roiBbox);
       deepLinkAutoLoad.current = true;    // bounded fetch → skip click-to-load
     }
 
@@ -1020,6 +1081,12 @@ function App() {
     if (Number.isFinite(view.multiLook)) setMultiLook(view.multiLook);
     if (view.compositeId) setCompositeId(view.compositeId);
     if (view.displayMode) setDisplayMode(view.displayMode);
+    // Basemap (W033): the link overrides the persisted localStorage choice.
+    if (view.mapMode != null) setMapMode(view.mapMode);
+    if (view.basemapStyle) {
+      if (BASEMAP_STYLES[view.basemapStyle]) setBasemapStyle(view.basemapStyle);
+      else addStatusLog?.('warning', `Link names unknown basemap style "${view.basemapStyle}" — keeping ${basemapStyle}`);
+    }
     if (Array.isArray(view.viewCenter)) setViewCenter(view.viewCenter);
     if (Number.isFinite(view.viewZoom)) setViewZoom(view.viewZoom);
 
@@ -1479,6 +1546,27 @@ function App() {
     });
   }, []);
 
+  // Journals want ≥300 dpi at final size; the export is the viewer canvas, so
+  // a small window at two-column width falls short.
+  const warnFigureDpi = useCallback((canvasWidth, format) => {
+    if (figureTheme !== 'publication' || format === 'svg' || !canvasWidth) return;
+    const dpi = canvasWidth / (figureWidthMm / 25.4);
+    if (dpi < 300) {
+      addStatusLog('warning', `Figure is ${Math.round(dpi)} dpi at ${figureWidthMm} mm — journals ask for 300`,
+        `Enlarge the viewer window, pick a narrower final width, or export SVG (needs ${Math.ceil(300 * figureWidthMm / 25.4)} px wide)`);
+    }
+  }, [figureTheme, figureWidthMm, addStatusLog]);
+
+  // Say so when overview zoom is not the selected frequency (GCOV: B under A).
+  const logOverviewSource = useCallback((data) => {
+    data?.overviewInfo?.().then((info) => {
+      if (info) {
+        addStatusLog('info', `Overview zoom drawn from frequency ${info.frequency} (${info.spacing.toFixed(0)} m grid)`,
+          'Zoom in for full-resolution tiles; pixel values and exports always use the selected frequency');
+      }
+    }).catch(() => {});
+  }, [addStatusLog]);
+
   // ── W030: load-scoped cancellation ────────────────────────────────────────
   // One AbortController per load operation, aborted when the user presses
   // Cancel or when a new load supersedes it. This is NOT the per-tile deck.gl
@@ -1806,6 +1894,7 @@ function App() {
               x: tx, y: ty, z: 0,
               bbox: { left, top, right, bottom },
               noCache: true,
+              maxChunks: STATS_TILE_MAX_CHUNKS,
             });
 
             if (tileData && tileData.bands) {
@@ -2278,6 +2367,8 @@ function App() {
     }
   }, [histogramData, displayMode, effectiveUseDecibels, addStatusLog, activeViewer, roiRGBData, roiRGBHistogramData, roiTSHistogramData]);
 
+  // Bumped per recompute so a superseded one drops its result.
+  const histogramSeqRef = useRef(0);
   // Recompute histogram (viewport-aware)
   const handleRecomputeHistogram = useCallback(async () => {
     debugLog('[histogram] handleRecomputeHistogram called, scope:', histogramScope, 'displayMode:', displayMode, 'hasGetTile:', !!imageData?.getTile, 'hasGetRGBTile:', !!imageData?.getRGBTile, 'compositeId:', compositeId);
@@ -2298,6 +2389,7 @@ function App() {
     }
 
     addStatusLog('info', `Recomputing histogram (${histogramScope})...`);
+    const seq = ++histogramSeqRef.current;
 
     try {
       // Compute viewport region bounds (used for viewport scope)
@@ -2358,6 +2450,21 @@ function App() {
             const s = chDef?.dataset && imageData.bandStats[chDef.dataset];
             if (s && s.mean_value > 0 && s.sample_stddev > 0) {
               hists[ch] = computeLogNormalHist(s.mean_value, s.sample_stddev);
+            } else if (chDef?.datasets?.length === 2
+                && imageData.bandStats[chDef.datasets[0]]?.mean_value > 0
+                && imageData.bandStats[chDef.datasets[1]]?.mean_value > 0) {
+              // Ratio channel (HH÷HV): no band statistics of its own. Rebuild
+              // the same linear window the load uses and mark it logX like the
+              // band channels, so the dB conversion below (and auto-stretch)
+              // treats all three channels alike. Reusing the live limits here
+              // left this channel in linear units while R and G went to dB.
+              const ratio = imageData.bandStats[chDef.datasets[0]].mean_value
+                / imageData.bandStats[chDef.datasets[1]].mean_value;
+              const lo = ratio * 0.3, hi = ratio * 3;
+              const numBins = 128;
+              hists[ch] = { bins: new Array(numBins).fill(1000 / numBins), min: lo, max: hi,
+                mean: ratio, binWidth: (hi - lo) / numBins, count: 1000, p2: lo, p98: hi,
+                logX: true, logMin: Math.log(lo), logMax: Math.log(hi) };
             } else {
               const cl = rgbContrastLimits?.[ch] || [0, 1];
               const numBins = 128;
@@ -2372,11 +2479,12 @@ function App() {
           if (effectiveUseDecibels) {
             const lims = {};
             for (const ch of ['R', 'G', 'B']) {
+              // Only logX histograms hold linear values; the last-resort
+              // flat one is built from the live limits, already in dB here.
               if (hists[ch]) {
-                lims[ch] = [
-                  toDb(hists[ch].p2),
-                  toDb(hists[ch].p98),
-                ];
+                lims[ch] = hists[ch].logX
+                  ? [toDb(hists[ch].p2), toDb(hists[ch].p98)]
+                  : [hists[ch].p2, hists[ch].p98];
               }
             }
             if (Object.keys(lims).length > 0) setRgbContrastLimits(lims);
@@ -2402,18 +2510,29 @@ function App() {
               x: tx, y: ty, z: 0,
               bbox: { left, top, right, bottom },
               noCache: true,
+              maxChunks: STATS_TILE_MAX_CHUNKS,
             }));
           }
         }
         addStatusLog('info', `Histogram: sampling ${tilePromises.length} tiles...`);
         const tileResults = await Promise.allSettled(tilePromises);
+        // A newer recompute started while these tiles were in flight (pan,
+        // scope change, reload) — its result is the one that should land.
+        if (seq !== histogramSeqRef.current) return;
 
+        // Chunk-capped tiles are mostly empty; take every valid pixel then.
+        let validTotal = 0;
+        for (const result of tileResults) {
+          const first = result.status === 'fulfilled' && result.value?.bands && Object.values(result.value.bands)[0];
+          if (first) for (let i = 0; i < first.length; i += 16) if (first[i] > 0) validTotal += 16;
+        }
+        const statStride = validTotal > 200000 ? 4 : 1;
         for (const result of tileResults) {
           if (result.status === 'fulfilled' && result.value?.bands) {
             const rgbBands = computeRGBBands(result.value.bands, compositeId, tileSize);
             for (const ch of ['R', 'G', 'B']) {
               const arr = rgbBands[ch];
-              for (let i = 0; i < arr.length; i += 4) {
+              for (let i = 0; i < arr.length; i += statStride) {
                 if (arr[i] > 0 && !isNaN(arr[i])) rawValues[ch].push(arr[i]);
               }
             }
@@ -2574,12 +2693,16 @@ function App() {
       // Skip histogram recompute if initial metadata contrast was just applied
       if (skipInitialHistogramRef.current) return;
       pendingAutoStretchRef.current = true;
-      // Recompute histogram in the new scale (both single-band and RGB)
-      if (imageData) {
+      // Recompute histogram in the new scale (both single-band and RGB).
+      // Not mid-load: a loader that flips dB for the incoming scene would
+      // otherwise stretch to the OUTGOING image's values and paint the new
+      // scene with them (GUNW opened after a GeoTIFF came up one flat colour).
+      // The stretch stays pending and runs on the new scene's histogram.
+      if (imageData && !loading) {
         handleRecomputeHistogram();
       }
     }
-  }, [useDecibels, imageData, handleRecomputeHistogram]);
+  }, [useDecibels, imageData, handleRecomputeHistogram, loading]);
 
   // Auto-stretch after dB-triggered histogram recompute completes
   useEffect(() => {
@@ -3129,14 +3252,14 @@ function App() {
         setNisarDatasets(datasets);
 
         if (datasets.length > 0) {
-          // Prefer frequency B when available (deep-link pins win — local
+          // Frequency A — B is the loaders' overview (deep-link pins win — local
           // ?file= state links use the same one-shot guards as W008)
-          const preferB = datasets.find(d => d.frequency === 'B') || datasets[0];
-          if (!consumeDeepLinkPin('freq')) setSelectedFrequency(preferB.frequency);
-          if (!consumeDeepLinkPin('pol')) setSelectedPolarization(preferB.polarization);
+          const preferred = pickDefaultDataset(datasets);
+          if (!consumeDeepLinkPin('freq')) setSelectedFrequency(preferred.frequency);
+          if (!consumeDeepLinkPin('pol')) setSelectedPolarization(preferred.polarization);
 
           // Apply auto-contrast immediately from metadata stats
-          const firstStats = preferB.stats;
+          const firstStats = preferred.stats;
           if (consumeDeepLinkPin('contrast')) {
             addStatusLog('info', 'Keeping deep-link contrast (metadata auto-contrast skipped)');
           } else if (firstStats?.mean_value > 0 && firstStats?.sample_stddev > 0) {
@@ -3978,6 +4101,7 @@ function App() {
       // to ride in the query string or it is never sent at all. Stripping it
       // here left OPERA/DAAC COGs unauthenticated: the proxy 401s and the
       // layer vanishes mid-load.
+      if (fileInfo.autoLoad) urlCogTriggered.current = true;  // collection pick: draw now
       setCogUrl(proxyUrlShared(url));
       setFileType('cog');
       addStatusLog('info', `Loading COG from: ${url}`);
@@ -4018,16 +4142,16 @@ function App() {
       setNisarDatasets(datasets);
 
       if (datasets.length > 0) {
-        // Prefer frequency B when available (deep-link pins win — W008 guard)
-        const preferB = datasets.find(d => d.frequency === 'B') || datasets[0];
-        if (!consumeDeepLinkPin('freq')) setSelectedFrequency(preferB.frequency);
-        if (!consumeDeepLinkPin('pol')) setSelectedPolarization(preferB.polarization);
+        // Frequency A — B is the loaders' overview (deep-link pins win — W008 guard)
+        const preferred = pickDefaultDataset(datasets);
+        if (!consumeDeepLinkPin('freq')) setSelectedFrequency(preferred.frequency);
+        if (!consumeDeepLinkPin('pol')) setSelectedPolarization(preferred.polarization);
 
         // Apply auto-contrast immediately from metadata stats (before data
         // loads). Peek — don't consume — the pin here: the load-stage
         // auto-contrast in handleLoadRemoteNISAR consumes it so the pin
         // survives until the raster actually renders (W008 guard).
-        const firstStats = preferB.stats;
+        const firstStats = preferred.stats;
         if (deepLinkPins.current.has('contrast')) {
           addStatusLog('info', 'Keeping deep-link contrast (metadata auto-contrast skipped)');
         } else if (firstStats?.mean_value > 0 && firstStats?.sample_stddev > 0) {
@@ -4061,12 +4185,18 @@ function App() {
       // Show dataset controls — user clicks "Load" manually (NISAR files are
       // large). Exception (W016): a bbox/wkt deep link bounds the fetch to the
       // region, so auto-load the selected dataset instead of waiting.
-      if (deepLinkAutoLoad.current && datasets.length > 0) {
+      // Picking a scene from a collection is already the deliberate click.
+      if ((deepLinkAutoLoad.current || fileInfo.autoLoad) && datasets.length > 0) {
+        addStatusLog('info', deepLinkAutoLoad.current
+          ? 'Deep-link region present — loading dataset automatically'
+          : 'Loading the selected scene');
         deepLinkAutoLoad.current = false;
-        addStatusLog('info', 'Deep-link region present — loading dataset automatically');
         // Next tick: let the freq/pol state set above commit first, and let
         // handleLoadRemoteNISAR (defined below) bind its ref.
-        setTimeout(() => handleLoadRemoteNISARRef.current?.(), 0);
+        // A collection pick may change frequency/polarisation from the
+        // previous scene (GUNW "HH" → GCOV "HHHH"); the ref is refreshed in an
+        // effect, so give that commit time to land before loading.
+        setTimeout(() => handleLoadRemoteNISARRef.current?.(), fileInfo.autoLoad ? 150 : 0);
       }
     } catch (e) {
       const isAuthErr = e.message?.includes('401') || e.message?.includes('403') || e.message?.includes('Unauthorized');
@@ -4196,6 +4326,7 @@ function App() {
 
         addStatusLog('success', 'Remote RGB composite loaded',
           `${data.width}x${data.height}, Composite: ${compositeId}`);
+        logOverviewSource(data);
 
         // Instant initial contrast from per-band stats (same as local file path)
         setUseDecibels(false);
@@ -4293,6 +4424,7 @@ function App() {
 
         addStatusLog('success', `Remote NISAR loaded: ${data.width}×${data.height}`,
           `URL: ${remoteUrl}`);
+        logOverviewSource(data);
 
         // Use embedded HDF5 statistics for auto-contrast (same as local file
         // path). Peek the deep-link pin — the background histogram below is
@@ -4334,7 +4466,11 @@ function App() {
       if (displayMode === 'rgb' && data.getRGBTile) {
         // RGB histogram: sample a single center tile (not 3×3 grid) to avoid
         // hundreds of remote chunk fetches that would block the UI
-        setUseDecibels(false); // Linear for RGB composites
+        // Linear for band composites. Decompositions open in dB: their
+        // component powers span decades, and a linear 2–98 % window crushes
+        // the two weaker ones.
+        const histDb = !SAR_COMPOSITES[compositeId]?.channels;
+        setUseDecibels(histDb);
         addStatusLog('info', 'Computing per-channel histograms in background...');
         const _histCompositeId = compositeId;
         (async () => {
@@ -4351,6 +4487,7 @@ function App() {
               x: 0, y: 0, z: 0,
               bbox: { left: rcCx - rcHalf, top: rcCy - rcHalf, right: rcCx + rcHalf, bottom: rcCy + rcHalf },
               noCache: true,
+              maxChunks: STATS_TILE_MAX_CHUNKS,
             });
             if (tileData && tileData.bands) {
               const rgbBands = computeRGBBands(tileData.bands, _histCompositeId, tileSize);
@@ -4366,14 +4503,14 @@ function App() {
             const lims = {};
             for (const ch of ['R', 'G', 'B']) {
               const arr = rawValues[ch] instanceof Float32Array ? rawValues[ch] : new Float32Array(rawValues[ch]);
-              const st = await computeChannelStatsAuto(arr, false);
+              const st = await computeChannelStatsAuto(arr, histDb);
               hists[ch] = st;
               lims[ch] = st ? [st.p2, st.p98] : [0, 1];
             }
             setHistogramData(hists);
             setRgbContrastLimits(lims);
-            addStatusLog('success', 'Per-channel contrast set (linear 2–98%)',
-              ['R', 'G', 'B'].map(ch => hists[ch] ? `${ch}: ${lims[ch][0].toExponential(2)}–${lims[ch][1].toExponential(2)}` : '').join(', '));
+            addStatusLog('success', `Per-channel contrast set (${histDb ? 'dB' : 'linear'} 2–98%)`,
+              ['R', 'G', 'B'].map(ch => hists[ch] ? `${ch}: ${histDb ? lims[ch][0].toFixed(1) : lims[ch][0].toExponential(2)}–${histDb ? lims[ch][1].toFixed(1) : lims[ch][1].toExponential(2)}` : '').join(', '));
           } catch (e) {
             addStatusLog('warning', 'Background histogram failed', e.message);
           }
@@ -4565,6 +4702,10 @@ function App() {
         const rm = data.renderMode || {};
         setUseDecibels(rm.transform === 'dB');
         if (rm.colormap) setColormap(rm.colormap);
+        // Phase has an arbitrary offset and scene-dependent span, so no fixed
+        // range fits: stretch to this scene once its histogram is in. (This
+        // used to happen only when the previous scene was in dB.)
+        if (rm.colormap === 'rdbu' || !rm.defaultRange) pendingAutoStretchRef.current = true;
         if (rm.defaultRange) {
           setContrastMin(rm.defaultRange[0]);
           setContrastMax(rm.defaultRange[1]);
@@ -4690,6 +4831,7 @@ function App() {
 
         addStatusLog('success', 'RGB composite loaded',
           `${data.width}x${data.height}, Composite: ${compositeId}`);
+        logOverviewSource(data);
       } else {
         // ── GCOV single band mode ──
         addStatusLog('info', `Loading NISAR dataset: ${selectedFrequency}/${selectedPolarization}`);
@@ -4703,6 +4845,7 @@ function App() {
 
         addStatusLog('success', 'NISAR dataset loaded',
           `${data.width}x${data.height}, CRS: ${data.crs}`);
+        logOverviewSource(data);
 
         // Progressive refinement: coarse grid → full-res in background
         data.onRefine = () => setTileVersion(v => v + 1);
@@ -4828,6 +4971,13 @@ function App() {
               ['R', 'G', 'B'].map(ch => `${ch}: ${lims[ch][0].toExponential(2)}–${lims[ch][1].toExponential(2)}`).join(', '));
           }
         }
+        // Decompositions: stretch to the first histogram of this load, in dB
+        // (component powers span decades; a linear window crushes two of them).
+        if (compositeId && !SAR_COMPOSITES[compositeId]?.channels) {
+          setUseDecibels(true);
+          setHistogramData(null);
+          pendingAutoStretchRef.current = true;
+        }
       }
 
       // For GUNW with a default render-mode range, apply it immediately (no tile reads)
@@ -4858,6 +5008,115 @@ function App() {
       resetLoadProgress();
     }
   }, [nisarFile, nisarFile2, nisarFile3, nisarProductType, selectedFrequency, selectedPolarization, selectedLayer, selectedGunwDataset, displayMode, compositeId, gunwDatasets, addStatusLog, autoFitIfNewScene, beginLoadAbort, endLoadAbort, handleLoadProgress, resetLoadProgress]);
+  handleLoadNISARRef.current = handleLoadNISAR;
+
+  // Scene collection → R/G/B: stack 2–3 ticked scenes (same grid) into one
+  // multi-date composite, first pick = R. GCOV streams one band per date;
+  // GeoTIFFs go through the multi-file COG reader. Self-contained on purpose:
+  // the single-file load paths keep their own state and are not involved.
+  const handleCatalogRGB = useCallback(async (picks) => {
+    if (!Array.isArray(picks) || picks.length < 2) return;
+    const pick = ++catalogPickRef.current;
+    const gen = ++loadGenRef.current;
+    const CH = ['R', 'G', 'B'];
+    const stale = () => pick !== catalogPickRef.current || gen !== loadGenRef.current;
+    setImageData(null);
+    // The pending stretch below fires on the next histogram; it must be this
+    // stack's, not the outgoing scene's still sitting in state.
+    setHistogramData(null);
+    setLoading(true);
+    setError(null);
+    addStatusLog('info', `Loading ${picks.length}-date RGB`,
+      picks.map((p, i) => `${CH[i]}: ${p.label}`).join('\n'));
+    try {
+      let data;
+      let detail;
+      if (picks[0].kind === 'cog') {
+        data = await loadCOGRGBComposite({
+          urls: picks.map((p) => proxyUrlShared(p.url)),
+          polNames: CH.slice(0, picks.length),
+          compositeId: 'multi-temporal',
+        });
+        detail = `${data.width}x${data.height}`;
+      } else {
+        const fetchHeaders = currentFetchHeaders();
+        const urls = picks.map((p) => proxyUrlShared(p.url, { tokenInQuery: false }));
+        const listed = await listNISARDatasetsFromUrl(urls[0], { fetchHeaders });
+        const datasets = listed.datasets || listed;
+        if (!datasets?.length) throw new Error('no GCOV datasets found in the first scene');
+        // Frequency B first (as single-scene loads do): three streamed dates
+        // of the frequency-A grid would triple an already heavy read.
+        const want = datasets.find((d) => d.frequency === 'B' && d.polarization === selectedPolarization)
+          || datasets.find((d) => d.frequency === 'B')
+          || datasets.find((d) => d.polarization === selectedPolarization)
+          || datasets[0];
+        const loaders = await Promise.all(urls.map((u, i) => loadNISARGCOVFromUrl(u, {
+          frequency: want.frequency,
+          polarization: want.polarization,
+          _streamReader: i === 0 ? listed._streamReader : undefined,
+          fetchHeaders,
+        })));
+        if (stale()) return;
+        const ref = loaders[0];
+        loaders.forEach((l, i) => {
+          const sameGrid = l.width === ref.width && l.height === ref.height
+            && (l.worldBounds || []).every((v, k) => Math.abs(v - ref.worldBounds[k]) < 1e-6);
+          if (!sameGrid) {
+            throw new Error(`${picks[i].label} is on a different grid than ${picks[0].label} — RGB needs pixel-aligned scenes`);
+          }
+        });
+        const getRGBTile = async (tileArgs) => {
+          const results = await Promise.all(loaders.map((l) => l.getTile(tileArgs)));
+          const valid = results.find((r) => r?.data);
+          if (!valid) return null;
+          const bands = {};
+          CH.forEach((ch, i) => { bands[ch] = results[i]?.data || new Float32Array(valid.data.length); });
+          return { bands, width: valid.width, height: valid.height, compositeId: 'multi-temporal' };
+        };
+        loaders.forEach((l) => {
+          l.onRefine = () => setTileVersion((v) => v + 1);
+          l.prefetchOverviewChunks?.().catch((e) =>
+            console.warn('[SARdine] RGB overview prefetch failed:', e.message));
+        });
+        data = {
+          bounds: ref.bounds, width: ref.width, height: ref.height,
+          crs: ref.crs, epsgCode: ref.epsgCode, worldBounds: ref.worldBounds,
+          xCoords: ref.xCoords, yCoords: ref.yCoords,
+          getRGBTile, getTile: getRGBTile,
+        };
+        detail = `${ref.width}x${ref.height}, ${want.frequency}/${want.polarization}`;
+      }
+      if (stale()) return;
+
+      // Leave single-scene state behind: the Dataset controls describe one
+      // file and would reload it over the composite.
+      setNisarProductType('GCOV');
+      setGunwDatasets(null);
+      setNisarFile(null);
+      setNisarDatasets([]);
+      setFileType('catalog');
+      setDisplayMode('multi-temporal');
+      setCompositeId('multi-temporal');
+      // dB, so the three dates are compared on the scale SAR is read in; the
+      // limits below are a starting point until the histogram stretch lands.
+      const cogLinear = picks[0].kind === 'cog';
+      setUseDecibels(!cogLinear);
+      useDecibelsRef.current = !cogLinear;
+      const start = cogLinear ? [0, 1] : [-25, -3];
+      setRgbContrastLimits({ R: start, G: start, B: start });
+      pendingAutoStretchRef.current = true;   // stretch to this stack once its histogram is in
+      setImageData(data);
+      autoFitIfNewScene(data.bounds);
+      addStatusLog('success', `${picks.length}-date RGB loaded`, detail);
+    } catch (e) {
+      if (stale()) return;
+      setImageData(null);
+      setError(`RGB from collection failed: ${e.message}`);
+      addStatusLog('error', 'RGB from collection failed', e.message);
+    } finally {
+      if (!stale()) setLoading(false);
+    }
+  }, [addStatusLog, currentFetchHeaders, selectedPolarization, autoFitIfNewScene]);
 
   // Export current view as GeoTIFF
   const [exporting, setExporting] = useState(false);
@@ -5952,6 +6211,7 @@ function App() {
     }
 
     addStatusLog('info', 'Capturing figure...');
+    warnFigureDpi(glCanvas.width, format);
 
     try {
       const vs = viewerRef.current.getViewState();
@@ -5974,7 +6234,10 @@ function App() {
         filename: sourceName,
         crs: imageData?.crs || '',
         histogramData: showHistogramOverlay ? histogramData : null,
-        polarization: selectedPolarization,
+        // Names the colour-bar quantity (γ⁰ HH); only GCOV backscatter qualifies —
+        // a stale selection must not label a COG or a GUNW layer.
+        polarization: (fileType === 'nisar' && nisarProductType === 'GCOV') ? selectedPolarization : '',
+        finalWidthMm: figureWidthMm,
         identification: imageData?.identification || null,
         colorblindMode,
         attribution,
@@ -6076,6 +6339,7 @@ function App() {
     }
 
     addStatusLog('info', 'Capturing figure with overlays...');
+    warnFigureDpi(glCanvas.width, format);
 
     try {
       const vs = viewerRef.current.getViewState();
@@ -6109,7 +6373,10 @@ function App() {
         imageWidth: imageData?.sourceWidth || imageData?.width,
         imageHeight: imageData?.sourceHeight || imageData?.height,
         histogramData: showHistogramOverlay ? histogramData : null,
-        polarization: selectedPolarization,
+        // Names the colour-bar quantity (γ⁰ HH); only GCOV backscatter qualifies —
+        // a stale selection must not label a COG or a GUNW layer.
+        polarization: (fileType === 'nisar' && nisarProductType === 'GCOV') ? selectedPolarization : '',
+        finalWidthMm: figureWidthMm,
         identification: imageData?.identification || null,
         classificationMap: classifierOpen ? classificationMap : null,
         classRegions,
@@ -6393,7 +6660,7 @@ function App() {
 
     if ((fileType === 'nisar' || fileType === 'nisar-gunw') && nisarFile) {
       handleLoadNISAR();
-    } else if ((fileType === 'nisar' || fileType === 'nisar-gunw' || fileType === 'cmr') && remoteUrl) {
+    } else if ((fileType === 'nisar' || fileType === 'nisar-gunw' || fileType === 'cmr' || fileType === 'catalog') && remoteUrl) {
       handleLoadRemoteNISAR();
     } else if ((fileType === 'cog' || fileType === 'remote') && cogUrl) {
       handleLoadCOG();
@@ -6710,12 +6977,17 @@ function App() {
       const result = await runModel(manifest, input, {
         signal: ctrl.signal,
         onProgress: (phase, done, total) => setModelProgress({ phase, done, total }),
+        displayDb: useDecibels, // 'display'-transform models follow the dB toggle
       });
       if (result.kind === 'classmap') {
         setModelOverlay(overlayFromClassmap(result, d.classes));
         setModelPreview(null);
       } else if (result.kind === 'raster') {
-        setModelPreview({ before: input.bands[0], after: result.data, width: result.width, height: result.height });
+        // A super-resolution model returns a larger grid than it was fed.
+        setModelPreview({
+          before: input.bands[0], after: result.data, width: input.width, height: input.height,
+          afterWidth: result.width, afterHeight: result.height,
+        });
       }
       setModelRunInfo({ id: manifest.id, ep: result.ep, weightsFrom: result.weightsFrom, elapsedMs: result.elapsedMs });
       addStatusLog('success', `Model ran: ${manifest['mlm:name']}`,
@@ -6728,7 +7000,7 @@ function App() {
       setModelProgress(null);
       modelAbortRef.current = null;
     }
-  }, [imageData, roi, extractRoiBandsForModel, overlayFromClassmap, addStatusLog]);
+  }, [imageData, roi, extractRoiBandsForModel, overlayFromClassmap, addStatusLog, useDecibels]);
 
   const handleCancelModel = useCallback(() => { modelAbortRef.current?.abort(); }, []);
 
@@ -6863,7 +7135,9 @@ function App() {
   useEffect(() => {
     if (imageData && !railAutoAdvancedRef.current) {
       railAutoAdvancedRef.current = true;
-      setActivePanel(prev => (prev === 'data' ? 'display' : prev));
+      // …unless a scene collection is open: its list lives in the Data panel
+      // and the next thing the user wants is the next scene.
+      setActivePanel(prev => (prev === 'data' && !catalogOpenRef.current ? 'display' : prev));
     }
     if (!imageData) railAutoAdvancedRef.current = false;
   }, [imageData]);
@@ -7054,12 +7328,16 @@ function App() {
           {/* Data Source Selection */}
           <CollapsibleSection title="Data Source">
             <div className="control-group">
-              <select value={fileType} onChange={(e) => setFileType(e.target.value)}>
+              <select
+                value={catalogOpen ? 'catalog' : fileType}
+                onChange={(e) => { setCatalogOpen(e.target.value === 'catalog'); setFileType(e.target.value); }}
+              >
                 <option value="nisar">Local HDF5 (NISAR GCOV)</option>
                 <option value="nisar-gunw">Local HDF5 (NISAR GUNW)</option>
                 <option value="local-tif">Local GeoTIFF</option>
                 <option value="remote">Remote URL / S3</option>
                 <option value="cmr">NISAR Search (CMR)</option>
+                <option value="catalog">Scene Collection (tagged catalog)</option>
               </select>
             </div>
           </CollapsibleSection>
@@ -7394,15 +7672,53 @@ function App() {
           )}
 
           {/* Scene Catalog (GeoJSON) */}
-          {fileType === 'catalog' && (
+          {catalogOpen && (
             <CollapsibleSection title="Scene Catalog">
               <SceneCatalog
-                onSelectScene={(sceneInfo) => {
+                onSelectScene={async (sceneInfo) => {
+                  // GUNW has no URL streaming path of its own; the local-file
+                  // loader reads any File-like, so hand it a Range-backed one.
+                  const isGunw = sceneInfo['sar:product_type'] === 'GUNW' || /_GUNW_/.test(sceneInfo.name || '');
+                  // Latest pick wins: a slow open must not load over a newer one.
+                  const pick = ++catalogPickRef.current;
+                  // Drop the outgoing scene now: its tiles must not linger under
+                  // the next scene's settings, and a blank map shows the click took.
+                  setImageData(null);
+                  setHistogramData(null);   // …nor its histogram feed the next auto-stretch
+                  if (isGunw) {
+                    try {
+                      const urlFile = await URLFile.open(proxyUrlShared(sceneInfo.url, { tokenInQuery: false }));
+                      if (pick !== catalogPickRef.current) return;
+                      setFileType('nisar-gunw');
+                      await handleNISARFileSelect(urlFile);
+                      if (pick !== catalogPickRef.current) return;
+                      // Let the file/layer state from the select commit first.
+                      setTimeout(() => handleLoadNISARRef.current?.(), 100);
+                    } catch (e) {
+                      addStatusLog('error', `Could not open ${sceneInfo.name}`, e.message);
+                    }
+                    return;
+                  }
+                  // Leaving a GUNW: the URL path never sets the product type,
+                  // so clear the interferogram state or the next GCOV is
+                  // loaded and drawn as if it were one.
+                  if (nisarProductType === 'GUNW') {
+                    // …and so are its phase colormap and linear scale.
+                    setColormap('grayscale');
+                    if ((sceneInfo.type || 'nisar') === 'nisar') setUseDecibels(true);
+                  }
+                  setNisarProductType('GCOV');
+                  setGunwDatasets(null);
+                  setNisarFile(null);
+                  setFileType('catalog');   // a GUNW pick left this at 'nisar-gunw'
                   handleRemoteFileSelect({
                     url: sceneInfo.url,
                     name: sceneInfo.name,
                     size: sceneInfo.size || 0,
                     type: sceneInfo.type || 'nisar',
+                    // No second "Load Dataset" click: that button sits below
+                    // the scene list, usually off-screen.
+                    autoLoad: true,
                     // A catalog feature may carry its own token; otherwise fall
                     // back to the stored EDL token. Without this the request
                     // goes out unauthenticated and the DAAC's OAuth redirect
@@ -7412,6 +7728,13 @@ function App() {
                 }}
                 onStatus={addStatusLog}
                 onLayersChange={setCatalogLayers}
+                initialUrl={catalogInitialUrl}
+                onFootprintsChange={setCatalogFootprints}
+                onRGB={handleCatalogRGB}
+                onCompare={(picks) => {
+                  setCompareInitialUrls(picks.map(({ url, label }) => ({ url: proxyUrlShared(url), label })));
+                  setCompareMode(true);
+                }}
               />
             </CollapsibleSection>
           )}
@@ -7496,7 +7819,10 @@ function App() {
                 )}
               </div>
 
-              <Field label="Frequency" className="control-group">
+{/* GCOV has no frequency choice: A is shown, and the loaders draw
+                  overview zoom from B on their own. GUNW keeps the selector. */}
+              {nisarProductType === 'GUNW' && (
+                            <Field label="Frequency" className="control-group">
                 <select
                   value={selectedFrequency}
                   onChange={(e) => {
@@ -7524,6 +7850,7 @@ function App() {
                   ))}
                 </select>
               </Field>
+              )}
 
               {/* GUNW-specific: Layer group selector */}
               {nisarProductType === 'GUNW' && (
@@ -8381,6 +8708,26 @@ function App() {
                     </div>
                   </div>
                 </div>
+                {/* Final printed width — publication type is set in points at this width. */}
+                {figureTheme === 'publication' && (
+                <div className="control-group u-mt-sm">
+                  <div className="control-row u-between">
+                    <label htmlFor="figureWidthMm" className="u-note-2" title="Width the figure will be printed at. Labels are set at 6–7 pt at this width (Nature: 89 / 120 / 183 mm).">
+                      Final width
+                    </label>
+                    <select
+                      id="figureWidthMm"
+                      value={figureWidthMm}
+                      onChange={(e) => { const mm = Number(e.target.value); setFigureWidthMm(mm); try { localStorage.setItem('sardine.figureWidthMm', String(mm)); } catch {} }}
+                      style={{ width: '55%', fontSize: 'var(--text-sm)', padding: '3px 6px' }}
+                    >
+                      <option value={FINAL_WIDTHS_MM.single}>1 column · {FINAL_WIDTHS_MM.single} mm</option>
+                      <option value={FINAL_WIDTHS_MM.onehalf}>1.5 column · {FINAL_WIDTHS_MM.onehalf} mm</option>
+                      <option value={FINAL_WIDTHS_MM.double}>2 column · {FINAL_WIDTHS_MM.double} mm</option>
+                    </select>
+                  </div>
+                </div>
+                )}
                 {/* Colorbar caption — always editable; empty falls back to dB/linear. */}
                 <div className="control-group u-mt-sm">
                   <div className="control-row u-between">
@@ -8391,7 +8738,7 @@ function App() {
                       id="colorbarLabel"
                       type="text"
                       value={colorbarLabel}
-                      placeholder="auto (dB / linear)"
+                      placeholder="auto (e.g. γ⁰ HH (dB))"
                       onChange={(e) => { setColorbarLabel(e.target.value); try { localStorage.setItem('sardine.colorbarLabel', e.target.value); } catch {} }}
                       onKeyDown={(e) => e.stopPropagation()}
                       style={{ width: '55%', fontSize: 'var(--text-sm)', padding: '3px 6px' }}
@@ -8409,7 +8756,7 @@ function App() {
                       checked={attributionEnabled}
                       onChange={(e) => setAttributionEnabled(e.target.checked)}
                     />
-                    <label htmlFor="attributionEnabled" title="Stamp vendor copyright + CSDA + 'Processed by Nick Steiner' onto the PNG">
+                    <label htmlFor="attributionEnabled" title="Stamp the vendor copyright, CSDA acknowledgement and an optional 'Processed by' name onto the figure">
                       Add attribution to PNG
                     </label>
                   </div>
@@ -8448,13 +8795,13 @@ function App() {
                   {attributionEnabled && (
                     <input
                       type="text"
-                      placeholder={`Processed by… (default: ${DEFAULT_PROCESSOR})`}
+                      placeholder="Processed by… (optional)"
                       value={attributionProcessor}
                       onChange={(e) => {
                         setAttributionProcessor(e.target.value);
                         try { localStorage.setItem('sardine.attribution.processor', e.target.value); } catch {}
                       }}
-                      title="Override the 'Processed by' name. Persists across sessions; leave blank to use default."
+                      title="Adds 'Processed by <name>' to the credit. Persists across sessions; leave blank to omit."
                       style={{
                         width: '100%',
                         marginTop: '4px',
@@ -9051,6 +9398,7 @@ function App() {
                         selectedPolarization, selectedFrequency,
                         multiLook, compositeId, displayMode,
                         viewCenter, viewZoom, roiBbox,
+                        mapMode, basemapStyle,
                         // The model behind the active overlay, so the link
                         // reproduces the product, not just the view.
                         modelId: (modelOverlay && modelRunInfo?.id && roiBbox) ? modelRunInfo.id : undefined,
@@ -9509,7 +9857,44 @@ function App() {
             )}
 
             {/* Multi-look toggle — hidden on main branch, needs more work */}
-            {/* Speckle filter — hidden on main branch, needs more work */}
+            {/* Speckle filter (display + rendered export). Not for GUNW: phase
+                and coherence are not multiplicative-speckle power. */}
+            {nisarProductType !== 'GUNW' && (
+              <Field label="Speckle filter" className="control-group">
+                <select
+                  value={speckleFilterType}
+                  title={getFilterTypes().find(f => f.id === speckleFilterType)?.description || 'No speckle filter'}
+                  onChange={(e) => {
+                    setSpeckleFilterType(e.target.value);
+                    addStatusLog('info', e.target.value === 'none'
+                      ? 'Speckle filter disabled'
+                      : `Speckle filter: ${e.target.value} ${speckleKernelSize}×${speckleKernelSize}`);
+                  }}
+                  style={{ width: '100%', marginTop: '4px' }}
+                >
+                  <option value="none">None</option>
+                  {getFilterTypes().map(f => (
+                    <option key={f.id} value={f.id}>{f.name}</option>
+                  ))}
+                </select>
+                {speckleFilterType !== 'none' && (
+                  <div style={{ marginTop: '4px' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                      <label style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>Kernel</label>
+                      <span className="value-display">{speckleKernelSize}×{speckleKernelSize}</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={3}
+                      max={11}
+                      step={2}
+                      value={speckleKernelSize}
+                      onChange={(e) => setSpeckleKernelSize(Number(e.target.value))}
+                    />
+                  </div>
+                )}
+              </Field>
+            )}
 
             {/* Mask toggles — only shown when mask dataset is available */}
             {imageData?.hasMask && (
@@ -9835,6 +10220,7 @@ function App() {
                     layerProps={mapLayerProps}
                     extraLayers={mapOvertureLayers}
                     rasterOverlays={mapRasterOverlays}
+                    fitBounds={mapFitBbox}
                     sceneBounds={imageData?.bounds || null}
                     imageWidth={imageData?.sourceWidth || imageData?.width}
                     imageHeight={imageData?.sourceHeight || imageData?.height}
@@ -10066,8 +10452,8 @@ function App() {
             wgs84Bounds={wgs84Bounds}
             visible={overviewMapVisible}
             onToggle={() => setOverviewMapVisible(v => !v)}
-            cmrFootprints={fileType === 'cmr' ? cmrFootprints : null}
-            onSelectFootprint={fileType === 'cmr' ? (idx) => {
+            cmrFootprints={catalogOpen ? catalogFootprints : fileType === 'cmr' ? cmrFootprints : null}
+            onSelectFootprint={catalogOpen ? (idx) => catalogFootprints[idx]?.select?.() : fileType === 'cmr' ? (idx) => {
               const fp = cmrFootprints[idx];
               if (!fp?.dataUrl) {
                 addStatusLog('warning', `No data URL for granule ${fp?.id || idx}`);

@@ -15,7 +15,7 @@
 
 import { getColormap, createColorbarRamp } from './colormap.js';
 import { SVGRecorder, svgToBlob } from './svg-recorder.js';
-import { setFigureStyle, getFigureStyle, makeScale } from './figure-style.js';
+import { setFigureStyle, getFigureStyle, makeScale, setFigurePxPerPt, pt, finalWidthPt, DEFAULT_FINAL_WIDTH_MM } from './figure-style.js';
 import { createStretchFn } from './stretch.js';
 import { SAR_COMPOSITES, COLORBLIND_MATRICES } from './sar-composites.js';
 import { drawHistogramCanvas } from '../components/HistogramOverlay.jsx';
@@ -75,7 +75,6 @@ export const VENDOR_OPTIONS = Object.freeze(
 );
 
 const CSDA_ACK = 'Data via NASA Commercial Smallsat Data Acquisition (CSDA) program';
-export const DEFAULT_PROCESSOR = 'Nick Steiner (CCNY/CUNY)';
 
 /**
  * Detect vendor from a filename or URL. Returns key in VENDORS, or null.
@@ -94,8 +93,8 @@ export function detectVendor(filenameOrUrl) {
  *
  * Format: "© {Vendor}, {YYYY}. All Rights Reserved · {CSDA ack if applicable} · Processed by {name}"
  *
- * Processor always defaults to Nick Steiner if not provided. If vendor is unknown,
- * the vendor copyright clause is omitted but processor is still stamped.
+ * "Processed by" appears only when a name is given — there is no default. With
+ * no known vendor and no name the result is an empty string (nothing is drawn).
  */
 export function buildAttribution({ vendor, year, processor } = {}) {
   const yr = year || new Date().getUTCFullYear();
@@ -105,7 +104,7 @@ export function buildAttribution({ vendor, year, processor } = {}) {
     parts.push(`© ${v.holder}, ${yr}. All Rights Reserved`);
     if (v.csda) parts.push(CSDA_ACK);
   }
-  parts.push(`Processed by ${processor || DEFAULT_PROCESSOR}`);
+  if (processor && String(processor).trim()) parts.push(`Processed by ${String(processor).trim()}`);
   return parts.join(' · ');
 }
 
@@ -178,7 +177,7 @@ function installHaloText(ctx) {
   const rawFill = ctx.fillText.bind(ctx);
   ctx.fillText = function (text, x, y, maxWidth) {
     const S = getFigureStyle();
-    if (S.halo && S.haloWidthEm > 0) {
+    if (!_haloOff && S.halo && S.haloWidthEm > 0) {
       // Font size from the current ctx.font (e.g. "600 15px 'Space Grotesk'").
       const m = /(\d+(?:\.\d+)?)px/.exec(this.font);
       const size = m ? parseFloat(m[1]) : 12;
@@ -207,6 +206,19 @@ function installHaloText(ctx) {
   };
 }
 
+// Margin text sits on the white page and takes no halo; only text drawn over
+// pixels does. Canvas path reads this flag; the SVG recorder has its own.
+let _haloOff = false;
+function withoutHalo(ctx, fn) {
+  const recHalo = ctx.halo;
+  _haloOff = true;
+  if (recHalo !== undefined) ctx.halo = null;
+  try { return fn(); } finally {
+    _haloOff = false;
+    if (recHalo !== undefined) ctx.halo = recHalo;
+  }
+}
+
 /** Split a css color into an opaque rgb string + separate alpha [0..1]. */
 function splitCss(css) {
   const s = String(css).trim();
@@ -220,101 +232,10 @@ function splitCss(css) {
 }
 
 export async function exportFigure(glCanvas, options = {}) {
-  const {
-    colormap = 'grayscale',
-    contrastLimits,
-    useDecibels = true,
-    compositeId = null,
-    viewState,
-    bounds,
-    filename = '',
-    crs = '',
-    histogramData = null,
-    polarization = '',
-    identification = null,
-    colorblindMode = 'off',
-    wgs84Bounds = null,
-    attribution = null,
-    annotations = [],
-    classMode = false,
-    classPalette = null,
-    classNames = null,
-    classLegend = null,
-    format = 'png',
-    theme = 'publication',
-    gridMode = 'lines',
-    colorbarLabel = '',
-    reverseColormap = false,
-    colormapBand = null,
-    frame = null,
-  } = options;
-
-  const S = setFigureStyle(theme);
-  const W = glCanvas.width;
-  const H = glCanvas.height;
-
-  // Target is either a real 2D context (PNG) or an SVGRecorder (SVG). Both
-  // implement the same Canvas2D surface, so every draw* helper below is shared.
-  const { ctx, finish } = makeTarget(W, H, format, { background: S.background });
-
-  // Draw the WebGL canvas content (embedded as <image> in the SVG path)
-  ctx.drawImage(glCanvas, 0, 0);
-
-  // Chrome scales with FIGURE SIZE (not dpr) so labels/bars stay proportional
-  // at any export resolution. dpr is still used for sub-canvas overlays that do
-  // their own logical-pixel math (annotations, histogram/location insets).
-  const dpr = window.devicePixelRatio || 1;
-  installExportFrame(frame, W, H, dpr);
-  const s = makeScale(W, H);
-
-  // 0. User annotations (drawn on top of SAR pixels, below chrome)
-  drawAnnotations(ctx, W, H, annotations, viewState, dpr);
-
-  const projected = isProjectedBounds(bounds, crs || null);
-
-  // 1. Figure border
-  drawBorder(ctx, W, H, s);
-
-  // 2. Coordinate grid + tick labels
-  drawCoordinateGrid(ctx, W, H, viewState, bounds, projected, s, gridMode);
-
-  // 3. Corner coordinates
-  drawCornerCoordinates(ctx, W, H, viewState, projected, s);
-
-  // 4. Scale bar (bottom-left)
-  drawScaleBar(ctx, W, H, viewState, bounds, projected, s);
-
-  // 5. Legend (top-right)
-  if (classMode) {
-    drawClassLegend(ctx, W, H, { classPalette, classNames, classLegend }, s);
-  } else if (compositeId) {
-    drawRGBLegend(ctx, W, H, compositeId, contrastLimits, useDecibels, s, colorblindMode);
-  } else {
-    drawColormapBar(ctx, W, H, colormap, contrastLimits, useDecibels, s, colorbarLabel, reverseColormap, colormapBand);
-  }
-
-  // 6. Metadata panel (bottom-right)
-  // Metadata box (SOURCE/CRS/SCALE/…) intentionally omitted from exports — it
-  // clutters the figure. Provenance lives in the {output}.tif.json sidecar.
-
-  // 7. SARdine branding (top-left)
-  drawBranding(ctx, W, H, s);
-
-  // 8. Histogram inset (top-left, below branding)
-  if (histogramData) {
-    drawHistogramInset(ctx, W, H, {
-      histogramData, compositeId, contrastLimits, useDecibels, polarization,
-    }, dpr);
-  }
-
-  // 9. Location inset — Bing VirtualEarth satellite thumbnail (bottom-left)
-  await drawLocationInset(ctx, W, H, wgs84Bounds, projected, dpr);
-
-  // 10. Attribution strip (bottom edge, drawn last to sit on top)
-  drawAttributionStrip(ctx, W, H, withBasemapCredit(attribution), s);
-  _exportFrame = null;
-
-  return finish();
+  return composeFigure(glCanvas, options, (ctx, W, H, dpr) => {
+    // User annotations (drawn on top of SAR pixels, below chrome)
+    drawAnnotations(ctx, W, H, options.annotations || [], options.viewState, dpr);
+  });
 }
 
 /**
@@ -333,32 +254,57 @@ export async function exportFigure(glCanvas, options = {}) {
  */
 export async function exportFigureWithOverlays(glCanvas, options = {}) {
   const {
-    colormap = 'grayscale',
-    contrastLimits,
-    useDecibels = true,
-    compositeId = null,
-    viewState,
-    bounds,
-    filename = '',
-    crs = '',
+    useDecibels = true, viewState, bounds,
     roi = null,
     roiLabel = '',          // ground-unit readout drawn above the box ("1.2 km × 0.8 km · 0.96 km²")
     transectLine = null,    // {x0,y0,x1,y1} image px — the measured line
     transectLabel = '',     // its ground-unit readout ("3.4 km · 47°")
     profileData = null,
     profileShow = { v: true, h: true, i: true },
-    imageWidth = 0,
-    imageHeight = 0,
+    imageWidth = 0, imageHeight = 0,
+    classificationMap = null, classRegions = [], classifierRoiDims = null,
+    annotations = [],
+  } = options;
+  return composeFigure(glCanvas, options, (ctx, W, H, dpr) => {
+    // User annotations (above SAR pixels, below ROI/profile/chrome)
+    drawAnnotations(ctx, W, H, annotations, viewState, dpr);
+    const placed = bounds && imageWidth && imageHeight && viewState;
+    if (classificationMap && classifierRoiDims && classRegions?.length && roi && placed) {
+      drawClassificationOverlay(ctx, W, H, roi, viewState, bounds, imageWidth, imageHeight, classificationMap, classRegions, classifierRoiDims);
+    }
+    if (roi && placed) drawROIOverlay(ctx, W, H, roi, viewState, bounds, imageWidth, imageHeight, dpr, roiLabel);
+    if (transectLine && placed) drawTransectOverlay(ctx, W, H, transectLine, viewState, bounds, imageWidth, imageHeight, dpr, transectLabel);
+    if (profileData && roi && placed) {
+      drawProfileOverlays(ctx, W, H, roi, profileData, profileShow, viewState, bounds, imageWidth, imageHeight, useDecibels, dpr);
+    }
+  });
+}
+
+/**
+ * Shared body of the single-panel exports. `onImage(ctx, W, H, dpr)` draws the
+ * caller's marks in IMAGE coordinates (origin = image top-left).
+ *
+ * Two layouts, chosen by the figure style:
+ *   - 'overlay' (dark): chrome is drawn on the image, as on screen.
+ *   - 'margins' (publication): the canvas grows gutters — axes left/bottom,
+ *     colour bar or class legend right, RGB legend and credit below — so
+ *     nothing but the scale bar and the user's marks sits on the data. Type is
+ *     set in points at `finalWidthMm`.
+ */
+async function composeFigure(glCanvas, options, onImage) {
+  const {
+    colormap = 'grayscale',
+    contrastLimits,
+    useDecibels = true,
+    compositeId = null,
+    viewState,
+    bounds,
+    crs = '',
     histogramData = null,
     polarization = '',
-    identification = null,
-    classificationMap = null,
-    classRegions = [],
-    classifierRoiDims = null,
     colorblindMode = 'off',
     wgs84Bounds = null,
     attribution = null,
-    annotations = [],
     classMode = false,
     classPalette = null,
     classNames = null,
@@ -370,6 +316,7 @@ export async function exportFigureWithOverlays(glCanvas, options = {}) {
     reverseColormap = false,
     colormapBand = null,
     frame = null,
+    finalWidthMm = DEFAULT_FINAL_WIDTH_MM,
   } = options;
 
   const S = setFigureStyle(theme);
@@ -377,67 +324,459 @@ export async function exportFigureWithOverlays(glCanvas, options = {}) {
   const H = glCanvas.height;
   const dpr = window.devicePixelRatio || 1;
   installExportFrame(frame, W, H, dpr);
-
-  const { ctx, finish } = makeTarget(W, H, format, { background: S.background });
-
-  // 1. Draw the WebGL canvas content (base layer; embedded as <image> for SVG)
-  ctx.drawImage(glCanvas, 0, 0);
-
-  // 1.5 User annotations (above SAR pixels, below ROI/profile/chrome)
-  drawAnnotations(ctx, W, H, annotations, viewState, dpr);
-
-  // 2. Draw data overlays directly on canvas
-  if (classificationMap && classifierRoiDims && classRegions?.length && roi && bounds && imageWidth && imageHeight && viewState) {
-    drawClassificationOverlay(ctx, W, H, roi, viewState, bounds, imageWidth, imageHeight, classificationMap, classRegions, classifierRoiDims);
-  }
-
-  if (roi && bounds && imageWidth && imageHeight && viewState) {
-    drawROIOverlay(ctx, W, H, roi, viewState, bounds, imageWidth, imageHeight, dpr, roiLabel);
-  }
-  if (transectLine && bounds && imageWidth && imageHeight && viewState) {
-    drawTransectOverlay(ctx, W, H, transectLine, viewState, bounds, imageWidth, imageHeight, dpr, transectLabel);
-  }
-
-  if (profileData && roi && bounds && imageWidth && imageHeight && viewState) {
-    drawProfileOverlays(ctx, W, H, roi, profileData, profileShow, viewState, bounds, imageWidth, imageHeight, useDecibels, dpr);
-  }
-
-  // 3. Draw the standard figure overlays (chrome scales with figure size)
-  const s = makeScale(W, H);
   const projected = isProjectedBounds(bounds, crs || null);
+  const credit = withBasemapCredit(attribution);
+  const classSpec = { classPalette, classNames, classLegend };
 
-  drawBorder(ctx, W, H, s);
-  drawCoordinateGrid(ctx, W, H, viewState, bounds, projected, s, gridMode);
-  drawCornerCoordinates(ctx, W, H, viewState, projected, s);
+  if (S.layout !== 'margins') {
+    // ── Overlay layout (dark / presentation) ──
+    setFigurePxPerPt(0);
+    const { ctx, finish } = makeTarget(W, H, format, { background: S.background });
+    ctx.drawImage(glCanvas, 0, 0);
+    const s = makeScale(W, H);
+    onImage(ctx, W, H, dpr);
+    drawBorder(ctx, W, H, s);
+    drawCoordinateGrid(ctx, W, H, viewState, bounds, projected, s, gridMode);
+    drawCornerCoordinates(ctx, W, H, viewState, projected, s);
+    drawScaleBar(ctx, W, H, viewState, bounds, projected, s);
+    if (classMode) drawClassLegend(ctx, W, H, classSpec, s);
+    else if (compositeId) drawRGBLegend(ctx, W, H, compositeId, contrastLimits, useDecibels, s, colorblindMode);
+    else drawColormapBar(ctx, W, H, colormap, contrastLimits, useDecibels, s, colorbarLabel, reverseColormap, colormapBand);
+    // Metadata box (SOURCE/CRS/SCALE/…) intentionally omitted from exports — it
+    // clutters the figure. Provenance lives in the {output}.tif.json sidecar.
+    drawBranding(ctx, W, H, s);
+    if (histogramData) drawHistogramInset(ctx, W, H, { histogramData, compositeId, contrastLimits, useDecibels, polarization }, dpr);
+    await drawLocationInset(ctx, W, H, wgs84Bounds, projected, dpr);
+    drawAttributionStrip(ctx, W, H, credit, s);
+    _exportFrame = null;
+    return finish();
+  }
+
+  // ── Margin layout (publication) ──
+  const axes = gridMode !== 'off' && !!viewState && (frame?.kind === 'map' || !!bounds);
+  const axisSpec = axes ? axisSpecFor(viewState, W, H, projected, crs) : null;
+  const rgbRows = (!classMode && compositeId) ? rgbLegendEntries(compositeId, contrastLimits, useDecibels, colorblindMode) : null;
+  const cbTitle = (!classMode && !compositeId) ? colorbarTitle(colorbarLabel, useDecibels, polarization) : '';
+  const L = marginLayout(W, H, {
+    finalWidthMm, axisSpec, credit, rgbRows,
+    right: classMode ? 'class' : (compositeId ? 'none' : 'colorbar'),
+    cbTitle,
+  });
+  setFigurePxPerPt(L.u);
+  const { ctx, finish } = makeTarget(L.outW, L.outH, format, { background: S.page });
+
+  // No-data ground: only inside the map frame.
+  ctx.fillStyle = S.background;
+  ctx.fillRect(L.x, L.y, W, H);
+
+  // Image + everything that belongs ON it, in image coordinates.
+  ctx.save();
+  ctx.translate(L.x, L.y);
+  ctx.drawImage(glCanvas, 0, 0);
+  const s = makeScale(W, H);
+  onImage(ctx, W, H, dpr);
+  if (axisSpec && gridMode === 'lines') drawFrameGridlines(ctx, W, H, axisSpec);
   drawScaleBar(ctx, W, H, viewState, bounds, projected, s);
-
-  if (classMode) {
-    drawClassLegend(ctx, W, H, { classPalette, classNames, classLegend }, s);
-  } else if (compositeId) {
-    drawRGBLegend(ctx, W, H, compositeId, contrastLimits, useDecibels, s, colorblindMode);
-  } else {
-    drawColormapBar(ctx, W, H, colormap, contrastLimits, useDecibels, s, colorbarLabel, reverseColormap, colormapBand);
-  }
-
-  // Metadata box (SOURCE/CRS/SCALE/…) intentionally omitted from exports — it
-  // clutters the figure. Provenance lives in the {output}.tif.json sidecar.
-  drawBranding(ctx, W, H, s);
-
-  // Histogram inset (top-left, below branding)
-  if (histogramData) {
-    drawHistogramInset(ctx, W, H, {
-      histogramData, compositeId, contrastLimits, useDecibels, polarization,
-    }, dpr);
-  }
-
-  // Location inset — Bing VirtualEarth satellite thumbnail (bottom-left)
+  if (histogramData) drawHistogramInset(ctx, W, H, { histogramData, compositeId, contrastLimits, useDecibels, polarization }, dpr);
   await drawLocationInset(ctx, W, H, wgs84Bounds, projected, dpr);
+  ctx.restore();
 
-  // Attribution strip (bottom edge, drawn last)
-  drawAttributionStrip(ctx, W, H, withBasemapCredit(attribution), s);
+  // Chrome in the margins: no halo, page-coordinate geometry.
+  withoutHalo(ctx, () => {
+    drawNeatline(ctx, L, W, H);
+    if (axisSpec) drawMarginAxes(ctx, L, W, H, axisSpec);
+    if (classMode) drawMarginClassLegend(ctx, L, W, H, classSpec);
+    else if (rgbRows) drawMarginRGBLegend(ctx, L, rgbRows);
+    else drawMarginColorbar(ctx, L, W, H, colormap, contrastLimits, cbTitle, reverseColormap, colormapBand);
+    drawMarginCredit(ctx, L, credit);
+  });
   _exportFrame = null;
-
+  setFigurePxPerPt(0);
   return finish();
+}
+
+// ── Number and label formatting (journal conventions) ───────────────────────
+// True minus (U+2212), the fewest decimals that distinguish the values, no
+// exponent notation, "to" for a range with a negative bound (an en dash next
+// to a minus sign is unreadable), a quantity with its unit in parentheses.
+
+const MINUS = '−';
+const NBSP = ' ';
+const SUP = { '-': '⁻', 0: '⁰', 1: '¹', 2: '²', 3: '³', 4: '⁴', 5: '⁵', 6: '⁶', 7: '⁷', 8: '⁸', 9: '⁹' };
+
+/** A number with at most `maxDecimals`, trailing zeros dropped, true minus. */
+export function fmtNumber(v, maxDecimals = 1) {
+  if (!Number.isFinite(v)) return '';
+  let str = Number(v.toFixed(maxDecimals)).toString();
+  if (str === '-0') str = '0';
+  return str.replace('-', MINUS);
+}
+
+/** A display limit: dB to 0.1; linear to 2 significant figures, a × 10ⁿ when tiny or huge. */
+export function fmtLimit(v, useDecibels) {
+  if (!Number.isFinite(v)) return '';
+  if (useDecibels) return fmtNumber(v, 1);
+  if (v === 0) return '0';
+  const a = Math.abs(v);
+  if (a >= 1e-3 && a < 1e4) return Number(v.toPrecision(2)).toString().replace('-', MINUS);
+  const exp = Math.floor(Math.log10(a));
+  const mant = fmtNumber(v / Math.pow(10, exp), 1);
+  return `${mant}${NBSP}×${NBSP}10${String(exp).split('').map((c) => SUP[c] ?? c).join('')}`;
+}
+
+/** "−22 to −4 dB", "2–14 dB", "0.071–0.67". */
+export function fmtRange(min, max, useDecibels) {
+  const a = fmtLimit(min, useDecibels), b = fmtLimit(max, useDecibels);
+  const sep = (min < 0 || max < 0) ? ' to ' : '–';
+  return `${a}${sep}${b}${useDecibels ? `${NBSP}dB` : ''}`;
+}
+
+/** "150° W", "68.5° N", "0°" — hemisphere letter, no sign, fewest decimals. */
+export function fmtDegrees(v, axis, step = 1) {
+  const dec = step >= 1 ? 0 : Math.min(4, Math.ceil(-Math.log10(step) - 1e-9));
+  const abs = Number(Math.abs(v).toFixed(dec));
+  if (abs === 0) return '0°';
+  const hem = axis === 'x' ? (v >= 0 ? 'E' : 'W') : (v >= 0 ? 'N' : 'S');
+  return `${abs}°${NBSP}${hem}`;
+}
+
+/** HDF5 covariance-term names are not polarisations: HHHH → HH, HVHV → HV. */
+function polLabel(name) {
+  const m = /^(HH|HV|VH|VV)\1$/.exec(String(name || ''));
+  return m ? m[1] : String(name || '');
+}
+
+/** "100 km" with a no-break space and no ".0". */
+function scaleBarLabel(label) {
+  return String(label).replace(/\.0+(?=\s)/, '').replace(/\s+/, NBSP);
+}
+
+/**
+ * Colour-bar title: quantity and unit. The caller's label wins. `polarization`
+ * is passed only for NISAR GCOV, whose backscatter is terrain-corrected γ⁰.
+ */
+function colorbarTitle(labelOverride, useDecibels, polarization) {
+  if (labelOverride) return labelOverride;
+  const pol = /^(HH|HV|VH|VV)\1$/.test(polarization || '') ? polLabel(polarization) : '';
+  if (pol) return useDecibels ? `γ⁰ ${pol} (dB)` : `γ⁰ ${pol}`;
+  return useDecibels ? 'dB' : '';
+}
+
+// ── Margin layout ───────────────────────────────────────────────────────────
+
+// Sizes in printed points (Nature: text 5–7 pt, rules ≥ 0.25 pt).
+const PT = { body: 7, tick: 6, credit: 5, rule: 0.5, tickLen: 2, gap: 2 };
+
+let _measureCtx = null;
+/** Text width in points for a size in points (layout runs before the target exists). */
+function textWidthPt(text, sizePt) {
+  if (!_measureCtx) _measureCtx = document.createElement('canvas').getContext('2d');
+  _measureCtx.font = `${sizePt * 10}px ${getFigureStyle().fontLabel}`;
+  return _measureCtx.measureText(String(text)).width / 10;
+}
+
+/**
+ * Tick positions (image px) and labels for both axes. Projected grids are
+ * labelled in km (or m when the view is under ~4 km) with an axis title;
+ * geographic and map-frame views in degrees with hemisphere letters. One
+ * interval serves both axes — the map is equal-scale.
+ */
+function axisSpecFor(viewState, W, H, projected, crs) {
+  const map = _exportFrame?.kind === 'map' ? _exportFrame : null;
+  if (map) {
+    // Meridians/parallels are screen-vertical/horizontal only when unrotated.
+    if (Math.abs(viewState.bearing || 0) > 0.01 || (viewState.pitch || 0) > 0.01) return { x: [], y: [], xTitle: '', yTitle: '' };
+    const [lonW, latN] = map.pixelToLonLat(0, 0, viewState, W, H);
+    const [lonE, latS] = map.pixelToLonLat(W, H, viewState, W, H);
+    const dLon = niceInterval(Math.abs(lonE - lonW), 4);
+    const dLat = niceInterval(Math.abs(latN - latS), 4);
+    const midLat = (latN + latS) / 2, midLon = (lonW + lonE) / 2;
+    const x = [], y = [];
+    for (let lon = Math.ceil(Math.min(lonW, lonE) / dLon) * dLon; lon <= Math.max(lonW, lonE) + 1e-9; lon += dLon) {
+      x.push({ px: map.lonLatToPixel(lon, midLat, viewState, W, H)[0], label: fmtDegrees(lon, 'x', dLon) });
+    }
+    for (let lat = Math.ceil(Math.min(latN, latS) / dLat) * dLat; lat <= Math.max(latN, latS) + 1e-9; lat += dLat) {
+      y.push({ px: map.lonLatToPixel(midLon, lat, viewState, W, H)[1], label: fmtDegrees(lat, 'y', dLat) });
+    }
+    return { x, y, xTitle: '', yTitle: '' };
+  }
+  const extent = computeVisibleExtent(viewState, W, H);
+  const ppu = extent.pixelsPerUnit;
+  const [cx, cy] = viewState.target || [0, 0];
+  // From the SHORT side, so a wide frame still gets several ticks on its
+  // short axis; crowded labels on the long axis are dropped when drawn.
+  const d = niceInterval(Math.min(extent.width, extent.height), 3);
+  const x = [], y = [];
+  let fmt, xTitle = '', yTitle = '';
+  if (projected) {
+    const km = d >= 1000;
+    const div = km ? 1000 : 1;
+    const dec = Math.max(0, Math.ceil(-Math.log10(d / div) - 1e-9));
+    fmt = (v) => fmtNumber(v / div, dec);
+    const utm = /EPSG:32[67]\d\d$/.test(String(crs || ''));
+    const unit = km ? 'km' : 'm';
+    xTitle = `${utm ? 'Easting' : 'x'} (${unit})`;
+    yTitle = `${utm ? 'Northing' : 'y'} (${unit})`;
+  }
+  for (let wx = Math.ceil(extent.minX / d) * d; wx <= extent.maxX + d * 1e-9; wx += d) {
+    x.push({ px: (wx - cx) * ppu + W / 2, label: projected ? fmt(wx) : fmtDegrees(wx, 'x', d) });
+  }
+  for (let wy = Math.ceil(extent.minY / d) * d; wy <= extent.maxY + d * 1e-9; wy += d) {
+    y.push({ px: -(wy - cy) * ppu + H / 2, label: projected ? fmt(wy) : fmtDegrees(wy, 'y', d) });
+  }
+  return { x, y, xTitle, yTitle };
+}
+
+/** Rows of the RGB key: letter, swatch colour, "HH  −22 to −4 dB". */
+function rgbLegendEntries(compositeId, contrastLimits, useDecibels, colorblindMode) {
+  const preset = SAR_COMPOSITES[compositeId];
+  const colors = colorblindChannelColors(colorblindMode);
+  return ['R', 'G', 'B'].map((key) => {
+    const chDef = preset?.channels?.[key];
+    const name = polLabel(preset?.channelLabels?.[key] || chDef?.label || chDef?.dataset || '');
+    const lim = Array.isArray(contrastLimits) ? contrastLimits : contrastLimits?.[key];
+    const range = lim ? fmtRange(lim[0], lim[1], useDecibels) : '';
+    return { key, color: colors[key], text: [name, range].filter(Boolean).join('  ') };
+  });
+}
+
+/**
+ * Gutter sizes for the margin layout. Everything is worked out in points and
+ * converted with u = px per point, where the OUTPUT width (image + gutters)
+ * equals the declared final width.
+ */
+function marginLayout(W, H, { finalWidthMm, axisSpec, credit, rgbRows, right, cbTitle }) {
+  const widthPt = finalWidthPt(finalWidthMm);
+  const yLabelW = axisSpec ? Math.max(0, ...axisSpec.y.map((t) => textWidthPt(t.label, PT.tick))) : 0;
+  const xLabelHalf = axisSpec ? Math.max(0, ...axisSpec.x.map((t) => textWidthPt(t.label, PT.tick))) / 2 : 0;
+  const hasTicks = axisSpec && (axisSpec.x.length || axisSpec.y.length);
+  const leftPt = hasTicks
+    ? PT.tickLen + PT.gap + yLabelW + (axisSpec.yTitle ? 3 + PT.body : 0) + 2
+    : 3;
+  const rightPt = right === 'colorbar' ? 5 + 7 + PT.tickLen + PT.gap + 17 + (cbTitle ? 3 + PT.body : 0) + 2
+    : right === 'class' ? 5 + PT.tick + 3 + 72 + 2
+    : Math.max(3, xLabelHalf + 1);
+  const u = W / Math.max(40, widthPt - leftPt - rightPt);
+  const framePt = W / u;
+
+  // RGB key under the axis: one row when the three entries fit, else stacked.
+  let legendRows = 0, legendInline = false;
+  if (rgbRows) {
+    const entryW = rgbRows.map((r) => PT.tick + 3 + textWidthPt(`${r.key}  ${r.text}`, PT.body));
+    legendInline = entryW.reduce((a, b) => a + b, 0) + 2 * 12 <= framePt;
+    legendRows = legendInline ? 1 : 3;
+  }
+  const axisPt = hasTicks ? PT.tickLen + PT.gap + PT.tick + (axisSpec.xTitle ? 3 + PT.body : 0) : 0;
+  const legendPt = legendRows ? 5 + legendRows * (PT.body + 2.5) : 0;
+  const creditPt = credit ? 4 + PT.credit : 0;
+  const topPt = 4;
+  const bottomPt = axisPt + legendPt + creditPt + 3;
+  return {
+    u, widthPt, framePt,
+    x: Math.round(leftPt * u), y: Math.round(topPt * u),
+    outW: Math.round(W + (leftPt + rightPt) * u),
+    outH: Math.round(H + (topPt + bottomPt) * u),
+    yLegend: Math.round(topPt * u) + H + (axisPt + 5) * u,
+    legendInline,
+  };
+}
+
+function drawNeatline(ctx, L, W, H) {
+  const S = getFigureStyle();
+  ctx.strokeStyle = S.hairline;
+  ctx.lineWidth = pt(PT.rule);
+  ctx.strokeRect(L.x, L.y, W, H);
+}
+
+/** Optional gridlines, in image coordinates, behind nothing but the marks. */
+function drawFrameGridlines(ctx, W, H, spec) {
+  const S = getFigureStyle();
+  ctx.save();
+  ctx.strokeStyle = S.gridLine;
+  ctx.lineWidth = Math.max(1, pt(0.25));
+  ctx.beginPath();
+  for (const t of spec.x) if (t.px > 0 && t.px < W) { ctx.moveTo(t.px, 0); ctx.lineTo(t.px, H); }
+  for (const t of spec.y) if (t.px > 0 && t.px < H) { ctx.moveTo(0, t.px); ctx.lineTo(W, t.px); }
+  ctx.stroke();
+  ctx.restore();
+}
+
+/** Outward ticks, labels and axis titles on the left and bottom of the frame. */
+function drawMarginAxes(ctx, L, W, H, spec) {
+  const S = getFigureStyle();
+  const tick = pt(PT.tickLen), gap = pt(PT.gap), size = pt(PT.tick);
+  ctx.save();
+  ctx.strokeStyle = S.hairline;
+  ctx.fillStyle = S.ink;
+  ctx.lineWidth = pt(PT.rule);
+  ctx.font = `${size}px ${S.fontLabel}`;
+
+  // x: bottom edge. Labels that would collide with the previous one are dropped.
+  const yb = L.y + H;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'top';
+  let lastRight = -Infinity;
+  for (const t of spec.x) {
+    if (t.px < 0 || t.px > W) continue;
+    const px = L.x + t.px;
+    ctx.beginPath(); ctx.moveTo(px, yb); ctx.lineTo(px, yb + tick); ctx.stroke();
+    const half = ctx.measureText(t.label).width / 2;
+    if (px - half < lastRight + size * 0.6) continue;
+    ctx.fillText(t.label, px, yb + tick + gap);
+    lastRight = px + half;
+  }
+  if (spec.xTitle) {
+    ctx.font = `${pt(PT.body)}px ${S.fontLabel}`;
+    ctx.fillText(spec.xTitle, L.x + W / 2, yb + tick + gap + size + pt(3));
+    ctx.font = `${size}px ${S.fontLabel}`;
+  }
+
+  // y: left edge.
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  let maxW = 0, lastTop = Infinity;
+  for (const t of spec.y) {
+    if (t.px < 0 || t.px > H) continue;
+    const py = L.y + t.px;
+    ctx.beginPath(); ctx.moveTo(L.x, py); ctx.lineTo(L.x - tick, py); ctx.stroke();
+    if (py + size / 2 > lastTop - size * 0.3) continue;
+    ctx.fillText(t.label, L.x - tick - gap, py);
+    maxW = Math.max(maxW, ctx.measureText(t.label).width);
+    lastTop = py - size / 2;
+  }
+  if (spec.yTitle) {
+    ctx.save();
+    ctx.translate(L.x - tick - gap - maxW - pt(3) - pt(PT.body) / 2, L.y + H / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.font = `${pt(PT.body)}px ${S.fontLabel}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(spec.yTitle, 0, 0);
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+/** Colour bar in the right gutter: round ticks on the right, rotated title beyond. */
+function drawMarginColorbar(ctx, L, W, H, colormapName, contrastLimits, title, reversed, band) {
+  const S = getFigureStyle();
+  const ramp = band ? createColorbarRamp(colormapName, reversed, contrastLimits, band) : null;
+  const [min, max] = ramp ? [ramp.min, ramp.max]
+    : (Array.isArray(contrastLimits) ? contrastLimits : [0, 1]);
+  const colormapFunc = getColormap(colormapName);
+  const barW = Math.round(pt(7));
+  const barH = Math.round(Math.min(H, Math.max(H * 0.45, pt(70))));
+  const barX = L.x + W + Math.round(pt(5));
+  const barY = L.y;
+
+  for (let y = 0; y < barH; y++) {
+    const t0 = 1 - y / barH;
+    const rgb = ramp ? ramp.sample(min + t0 * (max - min)) : colormapFunc(reversed ? 1 - t0 : t0);
+    ctx.fillStyle = `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
+    ctx.fillRect(barX, barY + y, barW, 1.5);
+  }
+  ctx.strokeStyle = S.hairline;
+  ctx.lineWidth = pt(PT.rule);
+  ctx.strokeRect(barX, barY, barW, barH);
+
+  const size = pt(PT.tick), tick = pt(PT.tickLen), gap = pt(PT.gap);
+  ctx.fillStyle = S.ink;
+  ctx.font = `${size}px ${S.fontLabel}`;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  let maxW = 0;
+  if (max > min) {
+    const d = niceInterval(max - min, 4);
+    const dec = Math.max(0, Math.ceil(-Math.log10(d) - 1e-9));
+    for (let v = Math.ceil(min / d - 1e-9) * d; v <= max + d * 1e-9; v += d) {
+      const py = barY + barH * (1 - (v - min) / (max - min));
+      ctx.beginPath(); ctx.moveTo(barX + barW, py); ctx.lineTo(barX + barW + tick, py); ctx.stroke();
+      const label = Math.abs(v) < 1e-3 || Math.abs(v) >= 1e4 ? fmtLimit(v, false) : fmtNumber(v, Math.min(dec, 6));
+      ctx.fillText(label, barX + barW + tick + gap, py);
+      maxW = Math.max(maxW, ctx.measureText(label).width);
+    }
+  }
+  if (title) {
+    ctx.save();
+    ctx.translate(barX + barW + tick + gap + maxW + pt(3) + pt(PT.body) / 2, barY + barH / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.font = `${pt(PT.body)}px ${S.fontLabel}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(title, 0, 0);
+    ctx.restore();
+  }
+}
+
+/** RGB key below the axis: black letter + swatch + "HH  −22 to −4 dB". */
+function drawMarginRGBLegend(ctx, L, rows) {
+  const S = getFigureStyle();
+  const size = pt(PT.body), sw = pt(PT.tick), rowH = pt(PT.body + 2.5);
+  ctx.save();
+  ctx.font = `${size}px ${S.fontLabel}`;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  let x = L.x, y = L.yLegend + rowH / 2;
+  for (const r of rows) {
+    ctx.fillStyle = r.color;
+    ctx.fillRect(x, y - sw / 2, sw, sw);
+    ctx.strokeStyle = S.hairline;
+    ctx.lineWidth = pt(0.25);
+    ctx.strokeRect(x, y - sw / 2, sw, sw);
+    ctx.fillStyle = S.ink;
+    const text = `${r.key}  ${r.text}`;
+    ctx.fillText(text, x + sw + pt(3), y);
+    if (L.legendInline) x += sw + pt(3) + ctx.measureText(text).width + pt(12);
+    else y += rowH;
+  }
+  ctx.restore();
+}
+
+/** Discrete class key in the right gutter. */
+function drawMarginClassLegend(ctx, L, W, H, { classPalette, classNames, classLegend }) {
+  const items = classLegendItems({ classPalette, classNames, classLegend });
+  if (!items) return;
+  const S = getFigureStyle();
+  const size = pt(PT.tick), rowH = pt(PT.tick + 3), maxW = pt(72);
+  const x = L.x + W + pt(5);
+  let y = L.y;
+  ctx.save();
+  ctx.font = `${size}px ${S.fontLabel}`;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  for (const it of items.shown) {
+    if (y + rowH > L.y + H) break;
+    const [r, g, b] = it.color || [128, 128, 128];
+    ctx.fillStyle = `rgb(${r},${g},${b})`;
+    ctx.fillRect(x, y, size, size);
+    ctx.strokeStyle = S.hairline;
+    ctx.lineWidth = pt(0.25);
+    ctx.strokeRect(x, y, size, size);
+    ctx.fillStyle = S.ink;
+    let name = it.name || `Class ${it.value}`;
+    while (name.length > 3 && ctx.measureText(name).width > maxW) name = `${name.slice(0, -2).trimEnd()}…`;
+    ctx.fillText(name, x + size + pt(3), y + size / 2);
+    y += rowH;
+  }
+  if (items.truncated) { ctx.fillStyle = S.ink; ctx.fillText('…', x + size + pt(3), y + size / 2); }
+  ctx.restore();
+}
+
+/** Credit line: bottom-right of the page, smallest type, never over the map. */
+function drawMarginCredit(ctx, L, credit) {
+  if (!credit) return;
+  const S = getFigureStyle();
+  let size = pt(PT.credit);
+  ctx.save();
+  ctx.font = `${size}px ${S.fontLabel}`;
+  const maxW = L.outW - pt(4);
+  const w = ctx.measureText(credit).width;
+  if (w > maxW) { size = Math.max(pt(4), size * maxW / w); ctx.font = `${size}px ${S.fontLabel}`; }
+  ctx.fillStyle = S.ink;
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'alphabetic';
+  ctx.fillText(credit, L.outW - pt(2), L.outH - pt(3), maxW);
+  ctx.restore();
 }
 
 // ── Overlay drawing helpers (Canvas 2D, not SVG) ────────────────────────────
@@ -556,7 +895,7 @@ function drawMarkLabel(ctx, W, H, text, x, y, align, baseline) {
   const s = makeScale(W, H);
   const fontSize = s(12);
   ctx.save();
-  ctx.font = `500 ${fontSize}px ${S.fontNumeric}`;
+  ctx.font = `${S.weightNumeric} ${fontSize}px ${S.fontNumeric}`;
   ctx.textAlign = align;
   ctx.textBaseline = baseline;
   if (!S.halo) {
@@ -793,8 +1132,16 @@ function drawCoordinateGrid(ctx, W, H, viewState, bounds, projected, s, gridMode
   const toX = (wx) => (wx - cx) * ppu + W / 2;
   const toY = (wy) => -(wy - cy) * ppu + H / 2;
 
-  const dx = niceInterval(extent.width, 3);
-  const dy = niceInterval(extent.height, 3);
+  // One interval for both axes — the map is equal-scale.
+  const dx = niceInterval(Math.min(extent.width, extent.height), 3);
+  const dy = dx;
+  // Projected grids in km (m under ~4 km), unit on the label; degrees with a
+  // hemisphere letter otherwise.
+  const km = dx >= 1000;
+  const dec = Math.max(0, Math.ceil(-Math.log10(dx / (km ? 1000 : 1)) - 1e-9));
+  const tickText = (v, axis) => (projected
+    ? `${fmtNumber(v / (km ? 1000 : 1), dec)}${NBSP}${km ? 'km' : 'm'}`
+    : fmtDegrees(v, axis, dx));
 
   const S = getFigureStyle();
 
@@ -827,7 +1174,7 @@ function drawCoordinateGrid(ctx, W, H, viewState, bounds, projected, s, gridMode
     ctx.fillStyle = S.inkMuted;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'bottom';
-    ctx.fillText(formatTickValue(wx, projected), px, H - tickPad);
+    ctx.fillText(tickText(wx, 'x'), px, H - tickPad);
     ctx.restore();
   }
 
@@ -852,7 +1199,7 @@ function drawCoordinateGrid(ctx, W, H, viewState, bounds, projected, s, gridMode
     ctx.fillStyle = S.inkMuted;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    ctx.fillText(formatTickValue(wy, projected), tickPad, py);
+    ctx.fillText(tickText(wy, 'y'), tickPad, py);
     ctx.restore();
   }
 }
@@ -889,7 +1236,7 @@ function drawGraticule(ctx, W, H, viewState, s, gridMode, fr) {
     ctx.save();
     ctx.font = `${tickFontSize}px ${S.fontNumeric}`;
     ctx.fillStyle = S.inkMuted; ctx.textAlign = 'center'; ctx.textBaseline = 'top';
-    ctx.fillText(formatTickValue(lon, false), px, tickPad);
+    ctx.fillText(fmtDegrees(lon, 'x', dLon), px, tickPad);
     ctx.restore();
   }
   for (let lat = Math.ceil(Math.min(latN, latS) / dLat) * dLat; lat <= Math.max(latN, latS); lat += dLat) {
@@ -901,7 +1248,7 @@ function drawGraticule(ctx, W, H, viewState, s, gridMode, fr) {
     ctx.save();
     ctx.font = `${tickFontSize}px ${S.fontNumeric}`;
     ctx.fillStyle = S.inkMuted; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
-    ctx.fillText(formatTickValue(lat, false), tickPad, py);
+    ctx.fillText(fmtDegrees(lat, 'y', dLat), tickPad, py);
     ctx.restore();
   }
 }
@@ -909,7 +1256,7 @@ function drawGraticule(ctx, W, H, viewState, s, gridMode, fr) {
 // ── 3. Corner coordinates ───────────────────────────────────────────────────
 
 function drawCornerCoordinates(ctx, W, H, viewState, projected, s) {
-  if (!viewState) return;
+  if (!viewState || getFigureStyle().cornerCoords === false) return;
 
   let corners;
   if (_exportFrame?.kind === 'map') {
@@ -971,7 +1318,8 @@ function drawScaleBar(ctx, W, H, viewState, bounds, projected, s) {
   // pixels per metre: Mercator ground scale at the view centre, or the
   // OrthographicView zoom when the image CRS is already metric.
   const ppu = mapFrame ? 1 / mapFrame.metersPerPixel(viewState) : Math.pow(2, viewState.zoom || 0);
-  const { barPixels, label } = computeScaleBar(ppu, s(150));
+  // Publication: about a fifth of the frame, at a 1/2/5 × 10ⁿ length.
+  const { barPixels, label } = computeScaleBar(ppu, getFigureStyle().layout === 'margins' ? W * 0.2 : s(150));
 
   const S = getFigureStyle();
 
@@ -991,6 +1339,28 @@ function drawScaleBar(ctx, W, H, viewState, bounds, projected, s) {
     if (S.panelStroke) { ctx.strokeStyle = S.panelStroke; ctx.lineWidth = s(1); ctx.stroke(); }
   }
 
+  const text = scaleBarLabel(label);
+  if (S.layout === 'margins') {
+    // Journal style: a plain black rule with end ticks, no colour. It is the
+    // one piece of chrome on the pixels, so it carries a white casing (and the
+    // label a halo) to hold over dark water and bright urban alike.
+    const rule = Math.max(2, pt(1.25)), cap = pt(2.5), casing = Math.max(1, pt(0.6));
+    const bx = pt(6), by = H - pt(6);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(bx - casing, by - rule - casing, barPixels + casing * 2, rule + casing * 2);
+    ctx.fillRect(bx - casing, by - cap - casing, rule + casing * 2, cap + casing * 2);
+    ctx.fillRect(bx + barPixels - rule - casing, by - cap - casing, rule + casing * 2, cap + casing * 2);
+    ctx.fillStyle = S.ink;
+    ctx.fillRect(bx, by - rule, barPixels, rule);
+    ctx.fillRect(bx, by - cap, rule, cap);
+    ctx.fillRect(bx + barPixels - rule, by - cap, rule, cap);
+    ctx.font = `${pt(PT.tick)}px ${S.fontLabel}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    ctx.fillText(text, bx + barPixels / 2, by - cap - pt(1.5));
+    return;
+  }
+
   // Bar — accent fill with end caps (classic map scale bar, square not rounded)
   ctx.fillStyle = S.accent;
   ctx.fillRect(x, y - barH, barPixels, barH);
@@ -999,11 +1369,11 @@ function drawScaleBar(ctx, W, H, viewState, bounds, projected, s) {
   ctx.fillRect(x + barPixels - s(1), y - barH - s(2), s(1), barH + s(2));
 
   // Label (mono numeric distance)
-  ctx.font = `500 ${fontSize}px ${S.fontNumeric}`;
+  ctx.font = `${S.weightNumeric} ${fontSize}px ${S.fontNumeric}`;
   ctx.fillStyle = S.inkSoft;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'bottom';
-  ctx.fillText(label, x + barPixels / 2, y - barH - s(5));
+  ctx.fillText(text, x + barPixels / 2, y - barH - s(5));
 }
 
 // ── 5a. RGB legend ──────────────────────────────────────────────────────────
@@ -1049,13 +1419,13 @@ function drawRGBLegend(ctx, W, H, compositeId, contrastLimits, useDecibels, s, c
 
   const labels = channels.map(({ key }) => {
     const chDef = preset?.channels?.[key];
-    const label = chDef?.label || chDef?.dataset || key;
+    const label = polLabel(preset?.channelLabels?.[key] || chDef?.label || chDef?.dataset || key);
     const limStr = formatLimit(contrastLimits, key, useDecibels);
     return `${label}  ${limStr}`;
   });
 
   // Measure width
-  ctx.font = `600 ${titleFontSize}px ${S.fontTitle}`;
+  ctx.font = `${S.weightTitle} ${titleFontSize}px ${S.fontTitle}`;
   let maxWidth = ctx.measureText(title).width;
   ctx.font = `${fontSize}px ${S.fontLabel}`;
   for (const l of labels) {
@@ -1077,7 +1447,7 @@ function drawRGBLegend(ctx, W, H, compositeId, contrastLimits, useDecibels, s, c
 
   // Title (display grotesk)
   ctx.fillStyle = S.ink;
-  ctx.font = `600 ${titleFontSize}px ${S.fontTitle}`;
+  ctx.font = `${S.weightTitle} ${titleFontSize}px ${S.fontTitle}`;
   ctx.textAlign = 'left';
   ctx.textBaseline = 'top';
   ctx.fillText(title, boxX + pad, boxY + pad);
@@ -1111,7 +1481,7 @@ function drawColormapBar(ctx, W, H, colormapName, contrastLimits, useDecibels, s
   const ramp = band ? createColorbarRamp(colormapName, reversed, contrastLimits, band) : null;
   const [min, max] = ramp ? [ramp.min, ramp.max]
     : (Array.isArray(contrastLimits) ? contrastLimits : [0, 1]);
-  const unitLabel = labelOverride || (useDecibels ? 'dB' : 'linear');
+  const unitLabel = labelOverride || (useDecibels ? 'dB' : '');
   const colormapFunc = getColormap(colormapName);
 
   const barW = s(14);
@@ -1154,11 +1524,11 @@ function drawColormapBar(ctx, W, H, colormapName, contrastLimits, useDecibels, s
   ctx.font = `${fontSize}px ${S.fontNumeric}`;
   ctx.textAlign = 'right';
   ctx.textBaseline = 'middle';
-  ctx.fillText(max.toFixed(1), labelX, barY);
-  ctx.fillText(min.toFixed(1), labelX, barY + barH);
+  ctx.fillText(fmtLimit(max, useDecibels), labelX, barY);
+  ctx.fillText(fmtLimit(min, useDecibels), labelX, barY + barH);
   // midpoint tick label for orientation
   ctx.fillStyle = S.inkMuted;
-  ctx.fillText(((min + max) / 2).toFixed(1), labelX, barY + barH / 2);
+  ctx.fillText(fmtLimit((min + max) / 2, useDecibels), labelX, barY + barH / 2);
 
   // Unit caption (sans), rotated up the right side of the bar.
   ctx.save();
@@ -1181,8 +1551,8 @@ function drawColormapBar(ctx, W, H, colormapName, contrastLimits, useDecibels, s
  * (256×3 packed RGB); names from classNames (index → label). `legend.items`
  * (already computed for the live view) is preferred when present.
  */
-function drawClassLegend(ctx, W, H, { classPalette, classNames, classLegend }, s) {
-  // Prefer the already-computed live legend items; else derive from classNames.
+/** Class-legend rows: the live legend's items if present, else from classNames. */
+function classLegendItems({ classPalette, classNames, classLegend }) {
   let items = Array.isArray(classLegend?.items) ? classLegend.items : null;
   if (!items && classNames) {
     items = Object.keys(classNames)
@@ -1197,11 +1567,15 @@ function drawClassLegend(ctx, W, H, { classPalette, classNames, classLegend }, s
         name: classNames[cls] || `Class ${cls}`,
       }));
   }
-  if (!items || items.length === 0) return;
-
+  if (!items || items.length === 0) return null;
   const MAX = 16;
-  const truncated = items.length > MAX || !!classLegend?.truncated;
-  const shown = items.slice(0, MAX);
+  return { shown: items.slice(0, MAX), truncated: items.length > MAX || !!classLegend?.truncated };
+}
+
+function drawClassLegend(ctx, W, H, spec, s) {
+  const legend = classLegendItems(spec);
+  if (!legend) return;
+  const { shown, truncated } = legend;
 
   const S = getFigureStyle();
   const fontSize = s(12);
@@ -1301,7 +1675,7 @@ function drawAttributionStrip(ctx, W, H, text, s) {
 
   // Editorial micro-credit: letter-spaced, quiet, bottom-right — not a badge.
   const label = String(text);
-  if ('letterSpacing' in ctx) { try { ctx.letterSpacing = `${s(0.5)}px`; } catch (_) {} }
+  if (S.letterSpacedCredit && 'letterSpacing' in ctx) { try { ctx.letterSpacing = `${s(0.5)}px`; } catch (_) {} }
   ctx.font = `${fontSize}px ${S.fontLabel}`;
 
   const maxTextW = W - margin * 2;
@@ -1341,17 +1715,8 @@ function drawAttributionStrip(ctx, W, H, text, s) {
 
 function formatLimit(contrastLimits, ch, useDecibels) {
   if (!contrastLimits) return '';
-  if (Array.isArray(contrastLimits)) {
-    const [min, max] = contrastLimits;
-    return useDecibels
-      ? `${min.toFixed(1)}–${max.toFixed(1)} dB`
-      : `${min.toExponential(1)}–${max.toExponential(1)}`;
-  }
-  const lim = contrastLimits[ch];
-  if (!lim) return '';
-  return useDecibels
-    ? `${lim[0].toFixed(1)}–${lim[1].toFixed(1)} dB`
-    : `${lim[0].toExponential(1)}–${lim[1].toExponential(1)}`;
+  const lim = Array.isArray(contrastLimits) ? contrastLimits : contrastLimits[ch];
+  return lim ? fmtRange(lim[0], lim[1], useDecibels) : '';
 }
 
 // ── 8. Histogram inset ───────────────────────────────────────────────────────
@@ -1657,28 +2022,34 @@ export function exportRGBColorbar(options = {}) {
 
   const S = setFigureStyle(theme);
   const dpr = window.devicePixelRatio || 1;
-  const s = (v) => Math.round(v * dpr);
+  // Publication: a standalone key set in points at 600 dpi (labels ≈ 6.4 pt,
+  // triangle ≈ 49 mm) — it was sized by dpr alone, i.e. 420 px wide whatever
+  // the figure, which put its labels near 3 pt once placed as an inset.
+  const journal = S.layout === 'margins';
+  setFigurePxPerPt(journal ? 600 / 72 : 0);
+  const s = journal ? makeScale(0, 0) : (v) => Math.round(v * dpr);
 
   const pad = s(14);
   const triSide = s(240);
   const triH = Math.round(triSide * Math.sqrt(3) / 2);
 
   // Canvas sizing: title, label above apex, triangle, labels below base, range table
-  const titleH = s(28);
+  const titleH = journal ? 0 : s(28); // the caption names the composite
   const apexLabelH = s(20);
   const baseLabelH = s(22);
   const rangeTableH = s(56);
   // Reserve generous room on both sides so the base vertex labels
   // ("G: …" left, "B: …" right) never clip against the canvas edge.
-  const sideRoom = s(90);
+  const sideRoom = s(journal ? 14 : 90);
   const canvasW = triSide + sideRoom * 2;
   const canvasH = titleH + apexLabelH + triH + baseLabelH + rangeTableH + pad * 2;
 
-  const { ctx, finish } = makeTarget(canvasW, canvasH, format, { background: S.background });
+  const ground = journal ? S.page : S.background;
+  const { ctx, finish } = makeTarget(canvasW, canvasH, format, { background: ground });
 
   // Background (SVG bg via makeTarget; canvas needs the explicit fill)
   if (format !== 'svg') {
-    ctx.fillStyle = S.background;
+    ctx.fillStyle = ground;
     ctx.fillRect(0, 0, canvasW, canvasH);
   }
 
@@ -1691,17 +2062,19 @@ export function exportRGBColorbar(options = {}) {
 
   // ── Title row: composite name (display grotesk), no branding wordmark ──
   let y = pad;
-  ctx.font = `600 ${s(14)}px ${S.fontTitle}`;
-  ctx.textAlign = 'left';
-  ctx.textBaseline = 'top';
-  ctx.fillStyle = S.ink;
-  ctx.fillText(preset.name, pad, y);
+  if (!journal) {
+    ctx.font = `${S.weightTitle} ${s(14)}px ${S.fontTitle}`;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillStyle = S.ink;
+    ctx.fillText(preset.name, pad, y);
 
-  ctx.fillStyle = S.inkMuted;
-  ctx.font = `${s(10)}px ${S.fontLabel}`;
-  ctx.textAlign = 'right';
-  ctx.fillText('RGB composite', canvasW - pad, y + s(3));
-  ctx.textAlign = 'left';
+    ctx.fillStyle = S.inkMuted;
+    ctx.font = `${s(10)}px ${S.fontLabel}`;
+    ctx.textAlign = 'right';
+    ctx.fillText('RGB composite', canvasW - pad, y + s(3));
+    ctx.textAlign = 'left';
+  }
 
   y += titleH;
 
@@ -1784,17 +2157,18 @@ export function exportRGBColorbar(options = {}) {
   ctx.stroke();
 
   // ── Vertex labels ──
-  const chDefs = {
-    R: preset.channels.R,
-    G: preset.channels.G,
-    B: preset.channels.B,
-  };
+  const chLabel = (ch) => polLabel(preset.channelLabels?.[ch]
+    || preset.channels?.[ch]?.label || preset.channels?.[ch]?.dataset || ch);
+  // Journal: black text only — coloured labels fail contrast (green on a
+  // light ground is ~3:1) and lean on hue. The swatch colours stay in the
+  // triangle itself.
+  const vertexText = (ch, label) => (journal ? `${ch}  ${label}` : `${ch}: ${label}`);
+  const inkFor = (ch) => (journal ? S.ink : cbColors[ch]);
+  const labelR = chLabel('R');
+  const labelG = chLabel('G');
+  const labelB = chLabel('B');
 
-  const labelR = chDefs.R?.label || chDefs.R?.dataset || 'R';
-  const labelG = chDefs.G?.label || chDefs.G?.dataset || 'G';
-  const labelB = chDefs.B?.label || chDefs.B?.dataset || 'B';
-
-  const labelFont = `600 ${s(11)}px ${S.fontLabel}`;
+  const labelFont = `${journal ? 400 : 600} ${s(journal ? 12 : 11)}px ${S.fontLabel}`;
   const subFont = `${s(10)}px ${S.fontNumeric}`;
   const cbColors = colorblindChannelColors(colorblindMode);
 
@@ -1802,45 +2176,43 @@ export function exportRGBColorbar(options = {}) {
   ctx.font = labelFont;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'bottom';
-  ctx.fillStyle = cbColors.R;
-  ctx.fillText(`R: ${labelR}`, vR[0], vR[1] - s(4));
+  ctx.fillStyle = inkFor('R');
+  ctx.fillText(vertexText('R', labelR), vR[0], vR[1] - s(4));
 
-  // G — below-left of base
-  ctx.textAlign = 'right';
+  // G — below-left of base (journal: starts at the vertex, under the base)
+  ctx.textAlign = journal ? 'left' : 'right';
   ctx.textBaseline = 'top';
-  ctx.fillStyle = cbColors.G;
-  ctx.fillText(`G: ${labelG}`, vG[0] + s(4), vG[1] + s(4));
+  ctx.fillStyle = inkFor('G');
+  ctx.fillText(vertexText('G', labelG), journal ? vG[0] : vG[0] + s(4), vG[1] + s(4));
 
-  // B — below-right of base
-  ctx.textAlign = 'left';
+  // B — below-right of base (journal: ends at the vertex)
+  ctx.textAlign = journal ? 'right' : 'left';
   ctx.textBaseline = 'top';
-  ctx.fillStyle = cbColors.B;
-  ctx.fillText(`B: ${labelB}`, vB[0] - s(4), vB[1] + s(4));
+  ctx.fillStyle = inkFor('B');
+  ctx.fillText(vertexText('B', labelB), journal ? vB[0] : vB[0] - s(4), vB[1] + s(4));
 
   // ── Contrast range table ──
   y = vG[1] + baseLabelH + s(8);
   const rangeX = pad + s(4);
-  const unit = useDecibels ? ' dB' : '';
 
   for (const ch of ['R', 'G', 'B']) {
     const color = cbColors[ch];
     const lim = contrastLimits?.[ch] || [-25, 0];
-    const minStr = useDecibels ? lim[0].toFixed(1) : lim[0].toExponential(1);
-    const maxStr = useDecibels ? lim[1].toFixed(1) : lim[1].toExponential(1);
 
     ctx.font = labelFont;
-    ctx.fillStyle = color;
+    ctx.fillStyle = journal ? S.ink : color;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
     ctx.fillText(ch, rangeX, y);
 
     ctx.font = subFont;
     ctx.fillStyle = S.inkMuted;
-    ctx.fillText(`${minStr} – ${maxStr}${unit}`, rangeX + s(18), y + s(1));
+    ctx.fillText(fmtRange(lim[0], lim[1], useDecibels), rangeX + s(18), y + s(1));
 
     y += s(16);
   }
 
+  setFigurePxPerPt(0);
   return finish();
 }
 
@@ -1867,6 +2239,8 @@ export async function exportFigureSideBySide(left, right, { format = 'png', them
   // Use the taller of the two heights; scale the shorter panel up
   const H = Math.max(lH, rH);
   const W = lW + divider + rW;
+  // Type in points at the default final width, shared by every panel.
+  setFigurePxPerPt(S.layout === 'margins' ? W / finalWidthPt(DEFAULT_FINAL_WIDTH_MM) : 0);
 
   const BG = S.background;
   const { ctx, finish } = makeTarget(W, H, format, { background: BG });
@@ -1997,6 +2371,8 @@ export async function exportFigureGrid(panels, { format = 'png', theme = 'public
 
   const W = cols * cellW + (cols - 1) * divider;
   const H = rows * cellH + (rows - 1) * divider;
+  // Type in points at the default final width, shared by every panel.
+  setFigurePxPerPt(S.layout === 'margins' ? W / finalWidthPt(DEFAULT_FINAL_WIDTH_MM) : 0);
 
   const BG = S.background;
   const { ctx, finish } = makeTarget(W, H, format, { background: BG });

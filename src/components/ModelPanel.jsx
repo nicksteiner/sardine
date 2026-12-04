@@ -31,14 +31,17 @@ const btnStyle = (enabled, color = 'var(--sardine-cyan, #4ec9d4)') => ({
 
 function fmtPct(v) { return `${(v * 100).toFixed(0)}%`; }
 
-/** Render a Float32 raster into a canvas, 2–98% dB-ish stretch. */
-function RasterPreview({ data, width, height, label }) {
+/** Render a Float32 raster into a canvas, 2–98% dB-ish stretch. The stretch
+ *  is taken from `stretchFrom` when given, so a before/after pair shares one
+ *  scale and differences are the model's, not the stretch's. */
+function RasterPreview({ data, width, height, label, stretchFrom, onClick, large }) {
   const ref = useRef(null);
   useEffect(() => {
     if (!ref.current || !data) return;
+    const src = stretchFrom || data;
     const vals = [];
-    for (let i = 0; i < data.length; i += Math.max(1, Math.floor(data.length / 5000))) {
-      const v = data[i];
+    for (let i = 0; i < src.length; i += Math.max(1, Math.floor(src.length / 5000))) {
+      const v = src[i];
       if (Number.isFinite(v) && v > 0) vals.push(toDb(v, 0));
     }
     vals.sort((a, b) => a - b);
@@ -59,12 +62,50 @@ function RasterPreview({ data, width, height, label }) {
       img.data[i * 4 + 3] = 255;
     }
     ctx.putImageData(img, 0, 0);
-  }, [data, width, height]);
+  }, [data, width, height, stretchFrom]);
   return (
     <div style={{ flex: 1, minWidth: 0 }}>
       <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)', marginBottom: 2 }}>{label}</div>
-      <canvas ref={ref} style={{ width: '100%', imageRendering: 'pixelated', border: '1px solid var(--sardine-border)', borderRadius: 2 }} />
+      <canvas ref={ref} onClick={onClick} title={onClick ? 'Click to enlarge' : undefined}
+        style={{
+          width: '100%', imageRendering: 'pixelated', border: '1px solid var(--sardine-border)', borderRadius: 2,
+          cursor: onClick ? 'zoom-in' : 'default',
+          ...(large ? { maxHeight: '82vh', objectFit: 'contain' } : {}),
+        }} />
     </div>
+  );
+}
+
+/** Before/after pair. Both canvases display at the same size, so a ×N
+ *  output shows N² model pixels where the input shows one. Click either to
+ *  open the pair full-window (the side rail is too narrow to judge detail). */
+function EnhancementPreview({ preview }) {
+  const [zoomed, setZoomed] = useState(false);
+  const aw = preview.afterWidth ?? preview.width;
+  const ah = preview.afterHeight ?? preview.height;
+  const pair = (large) => (
+    <>
+      <RasterPreview data={preview.before} width={preview.width} height={preview.height}
+        label={`input · ${preview.width}×${preview.height}`}
+        large={large} onClick={large ? undefined : () => setZoomed(true)} />
+      <RasterPreview data={preview.after} width={aw} height={ah} stretchFrom={preview.before}
+        label={`output · ${aw}×${ah}`}
+        large={large} onClick={large ? undefined : () => setZoomed(true)} />
+    </>
+  );
+  return (
+    <>
+      <div style={{ display: 'flex', gap: 6, margin: '4px 0' }}>{pair(false)}</div>
+      {zoomed && (
+        <div onClick={() => setZoomed(false)} title="Click to close"
+          style={{
+            position: 'fixed', inset: 0, zIndex: 10000, background: 'rgba(0,0,0,0.88)',
+            display: 'flex', gap: 12, padding: 24, alignItems: 'center', cursor: 'zoom-out',
+          }}>
+          {pair(true)}
+        </div>
+      )}
+    </>
   );
 }
 
@@ -75,7 +116,7 @@ export default function ModelPanel({
   runInfo,              // {id, ep, weightsFrom, elapsedMs} | null
   onRun, onCancel,
   overlayActive, onClearOverlay,
-  preview,              // {before, after, width, height} | null
+  preview,              // {before, after, width, height, afterWidth?, afterHeight?} | null
   // head training
   canFit, fitHint,
   liveFit, onLiveFitChange,
@@ -152,12 +193,7 @@ export default function ModelPanel({
       )}
 
       {/* Enhancement preview (before / after) */}
-      {preview && (
-        <div style={{ display: 'flex', gap: 6, margin: '4px 0' }}>
-          <RasterPreview data={preview.before} width={preview.width} height={preview.height} label="input (ROI)" />
-          <RasterPreview data={preview.after} width={preview.width} height={preview.height} label="model output" />
-        </div>
-      )}
+      {preview && <EnhancementPreview preview={preview} />}
 
       {/* Load model manifest */}
       <div style={{ display: 'flex', gap: 4, margin: '6px 0' }}>

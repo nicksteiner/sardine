@@ -9,7 +9,10 @@
  *   - gamma-map:  Gamma Maximum A Posteriori (Gamma-distributed intensity)
  *
  * All filters operate on linear power values (not dB).
- * NaN and zero are treated as no-data and excluded from kernels.
+ * NaN and zero are treated as no-data and excluded from kernels. On the GPU
+ * path nodata is 0 throughout: NaN is replaced before upload and never
+ * appears in the shader (WGSL rejects a constant NaN outright, and NaN
+ * tests are not reliable on real GPUs).
  *
  * Usage:
  *   import { applySpeckleFilter } from './gpu/spatial-filter.js';
@@ -20,7 +23,7 @@
  *   });
  */
 
-import { getDevice, hasWebGPU } from './webgpu-device.js';
+import { getDevice, hasWebGPU, guarded } from './webgpu-device.js';
 
 const WORKGROUP_X = 16;
 const WORKGROUP_Y = 16;
@@ -59,7 +62,6 @@ const TILE_SIZE: u32 = ${tileSize}u;
 const WG_X: u32 = ${WORKGROUP_X}u;
 const WG_Y: u32 = ${WORKGROUP_Y}u;
 const HALF_K: u32 = ${halfK}u;
-const NAN_BITS: u32 = 0x7FC00000u;
 
 var<workgroup> tile: array<f32, ${tileSize}>;
 
@@ -76,13 +78,9 @@ fn loadTile(wgBase: vec2u, lid: vec2u) {
     let gx = i32(wgBase.x) + i32(tx) - i32(HALF_K);
     let gy = i32(wgBase.y) + i32(ty) - i32(HALF_K);
 
-    var val = bitcast<f32>(NAN_BITS); // default: NaN (out of bounds / nodata)
+    var val = 0.0; // out of bounds reads as nodata
     if (gx >= 0 && gx < i32(params.width) && gy >= 0 && gy < i32(params.height)) {
       val = inputData[u32(gy) * params.width + u32(gx)];
-      // Treat zero as nodata
-      if (val == 0.0) {
-        val = bitcast<f32>(NAN_BITS);
-      }
     }
     tile[i] = val;
   }
@@ -94,9 +92,9 @@ fn tileAt(tx: u32, ty: u32) -> f32 {
   return tile[ty * TILE_W + tx];
 }
 
-// Check if value is valid (not NaN)
+// A kernel sample counts only if it is positive power (0 = nodata).
 fn isValid(v: f32) -> bool {
-  return v == v;  // NaN != NaN
+  return v > 0.0;
 }
 `;
 }
@@ -124,7 +122,7 @@ fn filterMain(
   let cy = lid.y + HALF_K;
 
   let center = tileAt(cx, cy);
-  if (!isValid(center)) {
+  if (center == 0.0) {
     outputData[py * params.width + px] = 0.0;
     return;
   }
@@ -168,7 +166,7 @@ fn filterMain(
   let cy = lid.y + HALF_K;
 
   let center = tileAt(cx, cy);
-  if (!isValid(center)) {
+  if (center == 0.0) {
     outputData[py * params.width + px] = 0.0;
     return;
   }
@@ -233,7 +231,7 @@ fn filterMain(
   let cy = lid.y + HALF_K;
 
   let center = tileAt(cx, cy);
-  if (!isValid(center)) {
+  if (center == 0.0) {
     outputData[py * params.width + px] = 0.0;
     return;
   }
@@ -308,7 +306,7 @@ fn filterMain(
   let cy = lid.y + HALF_K;
 
   let center = tileAt(cx, cy);
-  if (!isValid(center)) {
+  if (center == 0.0) {
     outputData[py * params.width + px] = 0.0;
     return;
   }
@@ -387,7 +385,7 @@ fn filterMain(
   let cy = lid.y + HALF_K;
 
   let center = tileAt(cx, cy);
-  if (!isValid(center)) {
+  if (center == 0.0) {
     outputData[py * params.width + px] = 0.0;
     return;
   }
@@ -459,11 +457,18 @@ fn filterMain(
 
 // ── Pipeline Cache ──────────────────────────────────────────────────────────
 
-const _pipelineCache = new Map();  // key: `${filterType}_${halfK}` → pipeline
+// Per device: a pipeline is dead once its device is lost, and using it on
+// the replacement device fails validation (silently — see guarded()).
+const _pipelineCache = new WeakMap();  // GPUDevice → Map(`${filterType}_${halfK}` → pipeline)
 
 async function ensurePipeline(device, filterType, halfK) {
+  let pipelines = _pipelineCache.get(device);
+  if (!pipelines) {
+    pipelines = new Map();
+    _pipelineCache.set(device, pipelines);
+  }
   const key = `${filterType}_${halfK}`;
-  if (_pipelineCache.has(key)) return _pipelineCache.get(key);
+  if (pipelines.has(key)) return pipelines.get(key);
 
   const shaderGenerators = {
     boxcar: boxcarShader,
@@ -477,15 +482,16 @@ async function ensurePipeline(device, filterType, halfK) {
   if (!gen) throw new Error(`Unknown filter type: ${filterType}`);
 
   const code = gen(halfK);
-  const pipeline = device.createComputePipeline({
+  // Cached only if it compiled: a failed pipeline must not stick.
+  const pipeline = await guarded(device, () => device.createComputePipeline({
     layout: 'auto',
     compute: {
       module: device.createShaderModule({ code }),
       entryPoint: 'filterMain',
     },
-  });
+  }));
 
-  _pipelineCache.set(key, pipeline);
+  pipelines.set(key, pipeline);
   return pipeline;
 }
 
@@ -679,14 +685,14 @@ function cpuGammaMap(data, width, height, halfK, enl) {
  * @param {number} height       - Image height in pixels
  * @param {Object} opts
  * @param {string} opts.type    - Filter type: 'boxcar'|'lee'|'enhanced-lee'|'frost'|'gamma-map'
- * @param {number} opts.kernelSize - Odd integer 3–15 (default 7)
+ * @param {number} opts.kernelSize - Odd integer 3–15 (default 3)
  * @param {number} opts.enl     - Equivalent number of looks (default 4, auto-estimate if 0)
  * @param {number} opts.damping - Frost damping factor (default 1.0)
  * @returns {Promise<Float32Array>} Filtered data (same dimensions)
  */
 export async function applySpeckleFilter(data, width, height, {
   type = 'lee',
-  kernelSize = 7,
+  kernelSize = 3,
   enl = 4,
   damping = 1.0,
   _forceBackend,  // 'cpu' | 'gpu' — for benchmarking; omit for normal auto-detection
@@ -780,25 +786,6 @@ async function gpuFilter(data, width, height, filterType, halfK, enl, damping) {
   const device = await getDevice();
   const pipeline = await ensurePipeline(device, filterType, halfK);
 
-  // Input buffer
-  const inputBuffer = device.createBuffer({
-    size: data.byteLength,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-  });
-  device.queue.writeBuffer(inputBuffer, 0, data);
-
-  // Output buffer
-  const outputBuffer = device.createBuffer({
-    size: data.byteLength,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
-  });
-
-  // Readback buffer
-  const readBuffer = device.createBuffer({
-    size: data.byteLength,
-    usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-  });
-
   // Params: width, height, halfK, enl, damping, pad×3
   const paramsData = new ArrayBuffer(32);
   const paramsU32 = new Uint32Array(paramsData);
@@ -808,51 +795,61 @@ async function gpuFilter(data, width, height, filterType, halfK, enl, damping) {
   paramsU32[2] = halfK;
   paramsF32[3] = enl;
   paramsF32[4] = damping;
-  paramsU32[5] = 0;
-  paramsU32[6] = 0;
-  paramsU32[7] = 0;
 
-  const paramsBuffer = device.createBuffer({
-    size: 32,
-    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-  });
-  device.queue.writeBuffer(paramsBuffer, 0, paramsData);
+  // NaN → 0 before upload (see the header note). Copy only when needed.
+  let upload = data;
+  for (let i = 0; i < data.length; i++) {
+    if (data[i] !== data[i]) {
+      upload = Float32Array.from(data, (v) => (v === v ? v : 0));
+      break;
+    }
+  }
 
-  // Bind group
-  const bindGroup = device.createBindGroup({
-    layout: pipeline.getBindGroupLayout(0),
-    entries: [
-      { binding: 0, resource: { buffer: inputBuffer } },
-      { binding: 1, resource: { buffer: paramsBuffer } },
-      { binding: 2, resource: { buffer: outputBuffer } },
-    ],
-  });
+  const buffers = [];
+  try {
+    // Create, encode and submit under error scopes: a validation or
+    // out-of-memory error here would otherwise read back as an all-zero
+    // (nodata) image instead of reaching the caller's CPU fallback.
+    const readBuffer = await guarded(device, () => {
+      const make = (size, usage) => {
+        const buf = device.createBuffer({ size, usage });
+        buffers.push(buf);
+        return buf;
+      };
+      const inputBuffer = make(data.byteLength, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+      const outputBuffer = make(data.byteLength, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
+      const readback = make(data.byteLength, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
+      const paramsBuffer = make(32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+      device.queue.writeBuffer(inputBuffer, 0, upload);
+      device.queue.writeBuffer(paramsBuffer, 0, paramsData);
 
-  // Dispatch
-  const numWgX = Math.ceil(width / WORKGROUP_X);
-  const numWgY = Math.ceil(height / WORKGROUP_Y);
+      const bindGroup = device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: inputBuffer } },
+          { binding: 1, resource: { buffer: paramsBuffer } },
+          { binding: 2, resource: { buffer: outputBuffer } },
+        ],
+      });
 
-  const encoder = device.createCommandEncoder();
-  const pass = encoder.beginComputePass();
-  pass.setPipeline(pipeline);
-  pass.setBindGroup(0, bindGroup);
-  pass.dispatchWorkgroups(numWgX, numWgY);
-  pass.end();
-  encoder.copyBufferToBuffer(outputBuffer, 0, readBuffer, 0, data.byteLength);
-  device.queue.submit([encoder.finish()]);
+      const encoder = device.createCommandEncoder();
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, bindGroup);
+      pass.dispatchWorkgroups(Math.ceil(width / WORKGROUP_X), Math.ceil(height / WORKGROUP_Y));
+      pass.end();
+      encoder.copyBufferToBuffer(outputBuffer, 0, readback, 0, data.byteLength);
+      device.queue.submit([encoder.finish()]);
+      return readback;
+    });
 
-  // Readback
-  await readBuffer.mapAsync(GPUMapMode.READ);
-  const result = new Float32Array(readBuffer.getMappedRange().slice(0));
-  readBuffer.unmap();
-
-  // Cleanup
-  inputBuffer.destroy();
-  outputBuffer.destroy();
-  readBuffer.destroy();
-  paramsBuffer.destroy();
-
-  return result;
+    await readBuffer.mapAsync(GPUMapMode.READ);
+    const result = new Float32Array(readBuffer.getMappedRange().slice(0));
+    readBuffer.unmap();
+    return result;
+  } finally {
+    for (const buf of buffers) buf.destroy();
+  }
 }
 
 // ── CPU Dispatch ────────────────────────────────────────────────────────────

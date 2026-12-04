@@ -44,7 +44,9 @@ export const INTERACTIONS = ['none', 'roi', 'click']; // 'click' reserved for W0
 /** Machine-readable input transforms. The runner applies these — backends
  *  receive exactly what the manifest declares. Explicit because silent
  *  preprocessing mismatch is the #1 cross-tool model failure mode. */
-export const TRANSFORMS = ['none', 'dB', 'power'];
+export const TRANSFORMS = ['none', 'dB', 'power', 'display'];
+// 'display' = whatever the viewer is showing: dB when the dB toggle is on
+// (SAR), raw values otherwise (optical, already-scaled rasters).
 
 /**
  * Validate a manifest. Returns {valid, errors[], warnings[]}. Unknown extra
@@ -80,6 +82,23 @@ export function validateManifest(m) {
   if (!INTERACTIONS.includes(interaction)) fail(`sardine:interaction must be one of ${INTERACTIONS.join(', ')}`);
   const mlCap = m['sardine:multilook'];
   if (mlCap != null && !(Number.isInteger(mlCap.max) && mlCap.max >= 1)) fail('sardine:multilook.max must be an integer ≥ 1');
+  // Output upsampling factor (super-resolution). Only a raster→raster task
+  // can change the grid; a classmap must stay on the input's pixels.
+  const scale = m['sardine:scale'];
+  if (scale != null) {
+    if (!(Number.isInteger(scale) && scale >= 1 && scale <= 8)) fail('sardine:scale must be an integer 1–8');
+    else if (scale > 1 && !(Array.isArray(m['mlm:tasks']) && m['mlm:tasks'].includes('enhancement'))) {
+      fail('sardine:scale > 1 requires the enhancement task');
+    }
+  }
+  if (m['sardine:nodata'] != null && !Number.isFinite(m['sardine:nodata'])) fail('sardine:nodata must be a finite number');
+  const norm = m['sardine:normalize'];
+  if (norm != null && !(Array.isArray(norm.percentiles) && norm.percentiles.length === 2
+    && norm.percentiles.every(Number.isFinite) && norm.percentiles[0] >= 0
+    && norm.percentiles[0] < norm.percentiles[1] && norm.percentiles[1] <= 100)) {
+    fail('sardine:normalize.percentiles must be [lo, hi] with 0 ≤ lo < hi ≤ 100');
+  }
+  if (m['sardine:levelDb'] != null && !Number.isFinite(m['sardine:levelDb'])) fail('sardine:levelDb must be a finite number');
 
   // Input spec — at least one input with bands + explicit transform
   const inputs = m['mlm:input'];
@@ -166,6 +185,20 @@ export function manifestDefaults(m) {
     bands: m['mlm:input']?.[0]?.bands ?? [],
     classes: m['mlm:output']?.[0]?.['classification:classes'] ?? null,
     tile: m['sardine:tile'] ?? { size: 256, overlap: 16 },
+    // Output pixels per input pixel, per axis (super-resolution); 1 = same grid.
+    scale: Number.isInteger(m['sardine:scale']) && m['sardine:scale'] >= 1 ? m['sardine:scale'] : 1,
+    // Finite sentinel the graph reads as nodata. The onnx backend writes it
+    // over every non-finite input value and pads tiles with it, so NaN never
+    // reaches an execution provider (NaN tests are unreliable on WebGPU).
+    nodata: Number.isFinite(m['sardine:nodata']) ? m['sardine:nodata'] : null,
+    // dB level the ROI median is shifted to before an enhancement run (and
+    // shifted back after) — makes a fixed-window net indifferent to gain.
+    levelDb: Number.isFinite(m['sardine:levelDb']) ? m['sardine:levelDb'] : null,
+    // Image-style models: the backend stretches the ROI between these two
+    // percentiles to [0, 1], runs the graph, and maps the result back to the
+    // source's own units (undoing the dB transform too). The graph marks
+    // nodata with a negative value.
+    normalize: Array.isArray(m['sardine:normalize']?.percentiles) ? m['sardine:normalize'].percentiles : null,
     // Coarsest box-filter multilook the model tolerates on its input. Models
     // that read speckle texture need 1 (native): averaging removes the cue.
     maxMultilook: Number.isInteger(m['sardine:multilook']?.max) && m['sardine:multilook'].max >= 1

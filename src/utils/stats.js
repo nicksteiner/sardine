@@ -18,6 +18,16 @@ export function toDb(power, floor = 1e-10) {
   return 10 * Math.log10(floor > 0 ? Math.max(power, floor) : power);
 }
 
+/**
+ * Power below this (−60 dB) is not signal. Noise-subtracted products (NISAR
+ * GCOV) clamp below-noise pixels — calm or flood water — to ~1e-14, i.e.
+ * −135 dB. On a flood scene those are several percent of the pixels, enough
+ * to drag the 2nd percentile there and wash the whole image out. They are
+ * left out of dB statistics; the shader still draws them (as black).
+ * Keep in sync with the WGSL copy in gpu/histogram-compute.js.
+ */
+export const DB_NOISE_FLOOR_POWER = 1e-6;
+
 
 /**
  * Filter + optionally-dB-convert a value array in one pass, caching valid
@@ -41,7 +51,7 @@ function filterAndConvert(data, useDecibels, stride = 1) {
     let val = data[i];
     if (isNaN(val) || !isFinite(val)) continue;
     if (useDecibels) {
-      if (val <= 0) continue;
+      if (val <= DB_NOISE_FLOOR_POWER) continue;
       val = toDb(val, 0);
     } else {
       if (val === 0) continue;
@@ -214,7 +224,7 @@ export function computeHistogram(data, useDecibels = true, numBins = 256, range 
       let val = data[i];
       if (isNaN(val) || !isFinite(val)) continue;
       if (useDecibels) {
-        if (val <= 0) continue;
+        if (val <= DB_NOISE_FLOOR_POWER) continue;
         val = toDb(val, 0);
       } else {
         if (val === 0) continue;
@@ -273,7 +283,7 @@ export async function sampleTileStats(getTile, sampleSize = 9, useDecibels = tru
             let val = tile.data[i];
             if (isNaN(val) || !isFinite(val)) continue;
             if (useDecibels) {
-              if (val <= 0) continue;
+              if (val <= DB_NOISE_FLOOR_POWER) continue;
               val = toDb(val, 0);
             } else {
               if (val === 0) continue;
@@ -310,7 +320,7 @@ export async function sampleTileStats(getTile, sampleSize = 9, useDecibels = tru
       let val = data[i];
       if (isNaN(val) || !isFinite(val)) continue;
       if (useDecibels) {
-        if (val <= 0) continue;
+        if (val <= DB_NOISE_FLOOR_POWER) continue;
         val = toDb(val, 0);
       } else {
         if (val === 0) continue;

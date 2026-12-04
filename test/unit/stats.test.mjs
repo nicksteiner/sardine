@@ -180,4 +180,17 @@ test('computeChannelStats: returns null for all-nodata input', () => {
   assert.equal(computeChannelStats([-1, 0], true), null, 'null when dB drops everything');
 });
 
+test('dB stats ignore below-noise clamps (flooded GCOV: ~4% of pixels at 1e-14)', () => {
+  const n = 10000;
+  const data = new Float32Array(n);
+  for (let i = 0; i < n; i++) data[i] = i < 400 ? 3e-14 : 0.01 + 0.3 * ((i * 7919) % 1000) / 1000;
+  const [lo, hi] = autoContrastLimits(data, true);
+  assert.ok(lo > -25 && lo < -15, `low limit ${lo} should sit on the signal, not at -135 dB`);
+  assert.ok(hi > -8 && hi < 0, `high limit ${hi}`);
+  const st = computeChannelStats(data, true);
+  assert.equal(st.count, n - 400);
+  assert.ok(st.p2 > -25);
+});
+
+
 await run();
