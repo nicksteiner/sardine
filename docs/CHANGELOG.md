@@ -7,7 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-04 — Models, scene collections, decompositions, speckle filter fixes
+
 ### Added
+- **H/α/A (Cloude-Pottier) and dual-pol H/α/γ composites** (#19). H/α/A needs quad-pol
+  GCOV with every off-diagonal covariance term (`HHHV`, `HHVV`, `HVVV`); the
+  eigendecomposition runs in the fragment shader, with a CPU path for export and a WGSL
+  batch path (`src/gpu/polsar-compute.js`). The dual-pol form needs `HHHH`, `HVHV`, `HHHV`.
+  Both open with dB off and limits H [0, 1], α [0, 90]. An H/α classification plane
+  (`HAlphaPlane.jsx`) plots the scene on the Cloude-Pottier zones.
 - **Super-resolution ×2 model (`sar-sr-x2-l`)** in the Models panel: a 335k-parameter
   SAR-native net (1.3 MB ONNX, shipped with the app) trained self-supervised on NISAR
   GCOV multilook pairs. Runs on the active band of the ROI and shows input and output

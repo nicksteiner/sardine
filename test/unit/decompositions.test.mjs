@@ -126,8 +126,12 @@ test('menu: decompositions need HHVV on the selected frequency', () => {
   const ids = (list) => list.map(c => c.id);
 
   assert.deepEqual(ids(getAvailableComposites([...quadA, ...dualB], 'A')),
-    ['hh-hv-vv', 'pauli', 'dual-pol-v', 'dual-pol-h', 'freeman-durden']);
-  assert.deepEqual(ids(getAvailableComposites([...quadA, ...dualB], 'B')), ['dual-pol-h']);
+    ['hh-hv-vv', 'pauli', 'dual-pol-v', 'dual-pol-h', 'freeman-durden', 'dual-pol-h-alpha-gamma']);
+  assert.deepEqual(ids(getAvailableComposites([...quadA, ...dualB], 'B')),
+    ['dual-pol-h', 'dual-pol-h-alpha-gamma']);
+  // H/α/A needs every off-diagonal term, HVVV included
+  assert.ok(!ids(getAvailableComposites(quadA, 'A')).includes('h-alpha-entropy'));
+  assert.ok(ids(getAvailableComposites([...quadA, ...ds('A', ['HVVV'])], 'A')).includes('h-alpha-entropy'));
   // Quad-pol powers without the off-diagonal terms (isFullCovariance = false)
   assert.deepEqual(ids(getAvailableComposites(ds('A', ['HHHH', 'HVHV', 'VVVV']), 'A')),
     ['hh-hv-vv', 'dual-pol-h']);
