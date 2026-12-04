@@ -25,5 +25,5 @@ identifiers:
     value: 10.5281/zenodo.23345870
     description: Concept DOI (all versions)
   - type: doi
-    value: 10.5281/zenodo.24837437
-    description: Version 1.1.0
+    value: 10.5281/zenodo.24841411
+    description: Version 1.1.1
