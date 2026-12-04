@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-04 — Remove a stray symlink from the 1.1.0 tree
+
+### Fixed
+- `node_modules` was committed as a symlink in 1.1.0; removed, and `.gitignore` now
+  ignores it as a file as well as a directory. No code changes from 1.1.0.
+
 ## [1.1.0] - 2026-12-04 — Models, scene collections, decompositions, speckle filter fixes
 
 ### Added
